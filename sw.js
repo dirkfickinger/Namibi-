@@ -1,6 +1,6 @@
 // Service worker: maakt de app volledig offline beschikbaar.
 // Verhoog VERSION bij elke wijziging zodat geïnstalleerde apps de nieuwe versie ophalen.
-const VERSION = 'v11';
+const VERSION = 'v12';
 const SHELL = `shell-${VERSION}`;
 const TILES = 'tiles';
 const MAX_TILES = 3000; // ca. 50–80 MB aan bewaarde kaarttegels
@@ -80,11 +80,10 @@ self.addEventListener('fetch', e => {
       caches.open(REFIMG).then(async c => {
         const cached = await c.match(req.url);
         if (cached) return cached;
-        let res;
-        try { res = await fetch(req.url, { mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer' }); }
-        catch { try { return await fetch(req); } catch { return new Response('', { status: 504 }); } }
-        if (res.ok) { await c.put(req.url, res.clone()); trimCache(c, MAX_REFIMG); }
-        return res;
+        let res = null;
+        try { res = await fetch(req.url, { mode: 'cors', credentials: 'omit' }); } catch { /* geen CORS: gewoon laden */ }
+        if (res?.ok) { await c.put(req.url, res.clone()); trimCache(c, MAX_REFIMG); return res; }
+        try { return await fetch(req); } catch { return res || new Response('', { status: 504 }); }
       })
     );
     return;
