@@ -16,13 +16,23 @@ Handig in de woestijn zonder bereik (zie *Offline gebruik* hieronder).
 - **👥 Samen reizen**: deel een reis met je reisgenoten. Jullie maken samen het reisplan en delen verhalen, foto's
   en dierwaarnemingen. Elke reis heeft een eigen **🦁 Dieren**-tabblad: bij een gedeelde reis ziet iedereen
   direct welke dieren de groep heeft gespot, met foto's en wie ze zag. Uitnodigen gaat met een eenmalige link. Rollen: eigenaar,
-  bewerken of alleen bekijken. Alles is **end-to-end versleuteld**: de server kan de inhoud niet lezen.
+  bewerken of alleen bekijken. Iedereen met bewerkrechten kan elk verhaal, elke waarneming en elke foto in de reis
+  aanpassen (de oorspronkelijke auteur blijft zichtbaar, met "bewerkt door …"). Alles is **end-to-end versleuteld**:
+  de server kan de inhoud niet lezen.
+- **🔔 Meldingen**: voegt een reisgenoot iets toe aan het reisplan, het dagboek of het dierenboek, dan krijgen de
+  andere leden van díe reis een melding – in de app (🔔 met overzicht) en desgewenst als pushmelding, ook als de app dicht
+  is (iPhone: vanaf iOS 16.4, app op het beginscherm). Wie geen lid is van de reis, krijgt nooit een melding.
+- **🌤️ Weer**: actueel weer en een verwachting van 7–14 dagen voor 11 plekken in Namibië én voor de stops uit je
+  reisplan (via Open-Meteo, zonder account). Het laatst opgehaalde weer blijft offline zichtbaar.
 - **👤 Mijn account**: op het startscherm zie je je naam, e-mail, gedeelde reizen en synchronisatiestatus;
   de accountpagina toont ook je bijdragen en privacy-instellingen.
 - **📔 Reisdagboek**: maak een reis aan en leg per dag verhalen vast met foto's, plaats, GPS-locatie, overnachting en gereden km.
 - **🦁 Dierencollectie**: een verzamelboek met 76 Namibische diersoorten (zoogdieren, vogels, zeedieren, reptielen).
   Fotografeer een dier en het vakje kleurt in met jouw foto. Verder: zeldzaamheidssterren, weetjes, waar je het dier kunt zien, badges
   (o.a. *Grote Vijf*), meerdere waarnemingen per dier, een omslagfoto kiezen en eigen soorten toevoegen.
+  **🗺️ Dierenkaart**: zie op de kaart van Namibië waar je elk dier zag, met je foto als speld – samen met de route
+  uit je reisplan. De plek komt uit de GPS van de foto (als die erin zit), je huidige locatie of een punt dat je op de
+  kaart aanwijst. Oudere waarnemingen met alleen een plaatsnaam worden geschat weergegeven.
 - **🧭 Ontdek**
   - ruim 40 bezienswaardigheden per regio, met tips, route via Google Maps, "bezocht" en een wensenlijst
   - aanbevolen accommodaties per regio (lodges, NWR-kampen, campings) met prijsindicatie
@@ -93,6 +103,9 @@ Gedeelde reizen gebruiken [Supabase](https://supabase.com) (gratis instapniveau)
    regels uit stap 2. Vul ze in [`js/config.js`](js/config.js) in en zet het adres van het project ook in de
    `connect-src` van de Content Security Policy in `index.html`.
    ⚠️ Zet **nooit** de `service_role`/`secret` key in de app.
+5. **Meldingen** (optioneel): deploy de Edge Function [`supabase/functions/notify`](supabase/functions/notify) met
+   *JWT-verificatie uit* (de functie controleert de gebruiker zelf). De pushsleutels (VAPID) maakt de functie bij de eerste
+   aanroep zelf aan en bewaart ze in de database, alleen leesbaar voor de server; je hoeft geen geheimen in te stellen.
 
 ### Hoe het delen beveiligd is
 
@@ -101,8 +114,9 @@ Gedeelde reizen gebruiken [Supabase](https://supabase.com) (gratis instapniveau)
 | **End-to-end versleuteling** | Elke gedeelde reis heeft een eigen willekeurige sleutel (AES-256-GCM). Reisplan, verhalen, waarnemingen en foto's worden in de app versleuteld voordat ze worden verstuurd. Supabase bewaart alleen onleesbare blokken. |
 | **Sleutel alleen in de link** | De sleutel staat in de uitnodigingslink ná het `#`-teken; dat deel wordt nooit naar een server gestuurd. De app haalt hem direct uit de adresbalk en bewaart hem in de (bij vergrendeling versleutelde) app-opslag. |
 | **Eenmalige uitnodigingen** | Elke uitnodiging bevat een willekeurig token (128 bit). De server kent alleen de SHA-256-hash; uitnodigingen werken één keer en verlopen na 7 dagen. De eigenaar kan ze intrekken. |
-| **Rechten in de database (RLS)** | Alleen leden zien een reis. Kijkers kunnen niets wijzigen; bewerkers kunnen het reisplan aanpassen en eigen verhalen/foto's beheren, maar niet die van anderen; alleen de eigenaar beheert leden. Auteur en tijdstip worden door de server gezet en zijn niet te vervalsen. Niet-ingelogden hebben nergens toegang. |
+| **Rechten in de database (RLS)** | Alleen leden zien een reis. Kijkers kunnen niets wijzigen; bewerkers kunnen het reisplan en alle verhalen, waarnemingen en foto's in de reis aanpassen; alleen de eigenaar beheert leden. Auteur en tijdstip worden door de server gezet en zijn niet te vervalsen. Niet-ingelogden hebben nergens toegang. |
 | **Gekoppelde blokken** | Elk versleuteld blok is cryptografisch gekoppeld aan reis, soort en id, zodat blokken niet onopgemerkt verwisseld kunnen worden. |
+| **Meldingen alleen voor leden** | De Edge Function `notify` controleert de afzender (ingelogd, bewerker of eigenaar van de reis). Wie een melding krijgt, bepaalt de database: uitsluitend toestellen van leden van díe reis. Een melding bevat alleen de naam van de afzender en het soort wijziging (nooit de inhoud) en is versleuteld voor het ontvangende toestel. Alleen bekende pushdiensten (Apple, Google, Mozilla, Microsoft) zijn toegestaan; per reis en afzender hoogstens één melding per 20 seconden. |
 | **Sessie veilig bewaard** | De inlogsessie staat in de app-opslag (versleuteld als de app-vergrendeling aan staat), niet in `localStorage`. |
 
 **Wat de server wél weet**: e-mailadressen, gekozen namen, wie lid is van welke reis, en wanneer en hoeveel er is

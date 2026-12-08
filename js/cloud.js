@@ -93,6 +93,13 @@ async function supabaseBackend() {
     },
     async download(tripId, pid) { const b = ok(await bucket().download(path(tripId, pid))); return new Uint8Array(await b.arrayBuffer()); },
     async removeFile(tripId, pid) { await bucket().remove([path(tripId, pid)]); },
+    async invoke(name, body) {
+      const { data, error } = await c.functions.invoke(name, { body });
+      if (error) throw new Error(error.message || 'Serverfout');
+      return data;
+    },
+    async registerPush(endpoint, p256dh, auth) { ok(await c.rpc('register_push', { p_endpoint: endpoint, p_p256dh: p256dh, p_auth: auth })); },
+    async unregisterPush(endpoint) { ok(await c.from('push_subscriptions').delete().eq('endpoint', endpoint)); },
     async removeAllFiles(tripId) {
       for (;;) {
         const list = ok(await bucket().list(tripId, { limit: 100 }));
@@ -136,6 +143,9 @@ function testBackend() {
     download: async (tripId, pid) => fromB64(await call('download', { tripId, pid })),
     removeFile: (tripId, pid) => call('removeFile', { tripId, pid }),
     removeAllFiles: tripId => call('removeAllFiles', { tripId }),
+    invoke: (name, body) => call('invoke', { name, body }),
+    registerPush: (endpoint, p256dh, auth) => call('registerPush', { endpoint, p256dh, auth }),
+    unregisterPush: endpoint => call('unregisterPush', { endpoint }),
   };
 }
 
@@ -177,7 +187,10 @@ export async function currentUser() {
 }
 export async function sendCode(email) { await (await backend()).sendCode(email.trim().toLowerCase()); }
 export async function verifyCode(email, code) { await (await backend()).verifyCode(email.trim().toLowerCase(), code.trim()); }
-export async function signOut() { await (await backend()).signOut(); await db.setKV('cloudMe', null); }
+export async function signOut() {
+  await disablePush().catch(() => {}); // dit toestel krijgt geen meldingen meer na uitloggen
+  await (await backend()).signOut(); await db.setKV('cloudMe', null);
+}
 export async function setDisplayName(name) {
   const be = await backend(); const me = await be.user();
   if (!me) throw new Error('Log eerst in.');
@@ -289,7 +302,8 @@ async function buildRow(be, tripIn, it) {
     const p = await db.get('photos', it.i);
     if (p?.blob) {
       const bytes = await encryptBytes(trip.cloud.key, photoAad(trip, it.i), new Uint8Array(await p.blob.arrayBuffer()));
-      await be.upload(trip.cloud.id, it.i, bytes);
+      // Bestaat de (versleutelde) foto al op de server, bijv. bij het bewerken van andermans verhaal? Dan blijft die staan.
+      try { await be.upload(trip.cloud.id, it.i, bytes); } catch (e) { if (!/exist|duplicate|409/i.test(e.message || "")) throw e; }
       obj = { created: p.created, taken: p.taken, type: p.blob.type };
     } else {
       try { await be.removeFile(trip.cloud.id, it.i); } catch { /* niet van mij of al weg */ }
@@ -311,10 +325,12 @@ async function pushTrip(be, trip) {
   }
   // Foto's eerst, zodat verhalen nooit naar een nog niet geüploade foto verwijzen.
   items.sort((a, b) => (a.k === 'photo' ? 0 : 1) - (b.k === 'photo' ? 0 : 1));
+  let notify = false;
   for (const it of items) {
     try {
       await be.push(await buildRow(be, trip, it));
       await dequeue(it);
+      if (['plan', 'entry', 'sighting'].includes(it.k)) notify = true;
     } catch (e) {
       if (isPermissionError(e)) {
         // Niet toegestaan (bijv. andermans verhaal): lokale wijziging vervalt, serverversie wordt opnieuw opgehaald.
@@ -323,6 +339,19 @@ async function pushTrip(be, trip) {
       } else throw e; // netwerkprobleem: later opnieuw
     }
   }
+  if (notify) requestNotify(be, trip.cloud.id);
+}
+
+// Vraag de server om de andere leden van deze reis een melding te sturen (de server bepaalt wie dat zijn).
+const notifyTimers = new Map();
+function requestNotify(be, cloudId, attempt = 0) {
+  clearTimeout(notifyTimers.get(cloudId));
+  notifyTimers.set(cloudId, setTimeout(async () => {
+    try {
+      const r = await be.invoke('notify', { action: 'notify', trip: cloudId });
+      if (r?.retry && attempt < 5) requestNotify(be, cloudId, attempt + 1);
+    } catch { /* meldingen zijn een extraatje; de gegevens zijn al verstuurd */ }
+  }, attempt ? 26000 : 3000));
 }
 
 async function ensureCustomAnimal(a) {
@@ -346,6 +375,14 @@ async function pullTrip(be, trip, me) {
   const pending = new Set((await db.getKV('outbox', [])).filter(o => o.t === trip.id).map(o => `${o.k}|${o.i}`));
   let changedAny = false, bad = 0, good = 0;
   const authors = new Set([me.id]);
+  // Meldingen alleen voor nieuwe wijzigingen van anderen, niet bij de eerste keer ophalen of opnieuw inlezen.
+  const seenUntil = st.seenUntil || 0, firstSync = !st.seenUntil && !st.cursor;
+  const feed = [];
+  const note = (row, ev) => {
+    const at = Date.parse(row.updated_at) || Date.now();
+    if (firstSync || at <= seenUntil || !row.updated_by || row.updated_by === me.id || row.deleted) return;
+    feed.push({ id: `${row.kind}:${row.id}:${row.seq}`, at, tripId: trip.id, who: row.updated_by, kind: row.kind, ...ev });
+  };
 
   // Eerder mislukte foto-downloads opnieuw proberen.
   const retry = [];
@@ -356,7 +393,8 @@ async function pullTrip(be, trip, me) {
     const rows = await be.pull(trip.cloud.id, st.cursor);
     for (const row of rows) {
       st.cursor = Math.max(st.cursor, Number(row.seq) || 0);
-      authors.add(row.author);
+      st.seenUntil = Math.max(st.seenUntil || 0, Date.parse(row.updated_at) || 0);
+      authors.add(row.author); if (row.updated_by) authors.add(row.updated_by);
       if (pending.has(`${row.kind}|${row.id}`)) continue; // eigen niet-verzonden wijziging gaat voor
       let obj;
       try { obj = sanitizeShared(row.kind, await decryptRecord(trip, row)); good++; } catch { bad++; continue; }
@@ -365,13 +403,27 @@ async function pullTrip(be, trip, me) {
       if (row.kind === 'trip') {
         if (!row.deleted) await updateTrip(trip, t => { Object.assign(t, { name: obj.name, start: obj.start || t.start, end: obj.end || t.end, who: obj.who }); if (t.end < t.start) t.end = t.start; });
       } else if (row.kind === 'plan') {
-        if (!row.deleted) await updateTrip(trip, t => { t.plan = obj.plan; });
+        if (!row.deleted) {
+          const before = new Map((trip.plan || []).map(x => [x.id, x]));
+          const after = new Set(obj.plan.map(x => x.id));
+          const added = obj.plan.filter(x => !before.has(x.id)).map(x => x.name);
+          const removed = [...before.values()].filter(x => !after.has(x.id)).map(x => x.name);
+          note(row, { action: added.length ? 'add' : removed.length ? 'remove' : 'edit', names: (added.length ? added : removed).slice(0, 5) });
+          await updateTrip(trip, t => { t.plan = obj.plan; });
+        }
       } else if (row.kind === 'entry') {
         if (row.deleted) await db.del('entries', row.id);
-        else await db.put('entries', { ...obj, id: row.id, tripId: trip.id, by: row.author });
+        else {
+          note(row, { action: (await db.get('entries', row.id)) ? 'edit' : 'add', title: obj.title });
+          await db.put('entries', { ...obj, id: row.id, tripId: trip.id, by: row.author, editedBy: row.updated_by !== row.author ? row.updated_by : undefined });
+        }
       } else if (row.kind === 'sighting') {
         if (row.deleted) await db.del('sightings', row.id);
-        else { const { animal, ...rest } = obj; await ensureCustomAnimal(animal); await db.put('sightings', { ...rest, id: row.id, tripId: trip.id, by: row.author }); }
+        else {
+          const { animal, ...rest } = obj; await ensureCustomAnimal(animal);
+          note(row, { action: (await db.get('sightings', row.id)) ? 'edit' : 'add', animalId: obj.animalId, photos: obj.photos.length });
+          await db.put('sightings', { ...rest, id: row.id, tripId: trip.id, by: row.author, editedBy: row.updated_by !== row.author ? row.updated_by : undefined });
+        }
       } else if (row.kind === 'photo') {
         if (row.deleted) { if (await db.get('photos', row.id)) await deletePhoto(row.id); }
         else if (!(await fetchPhoto(be, trip, row.id, obj))) st.retry.push({ id: row.id, meta: obj });
@@ -383,6 +435,7 @@ async function pullTrip(be, trip, me) {
   const keyError = bad > 0 && good === 0;
   if (!!trip.cloud.keyError !== keyError) { await updateTrip(trip, t => { if (t.cloud) t.cloud.keyError = keyError || undefined; }); changedAny = true; }
   await saveSyncState(trip.cloud.id, st);
+  if (feed.length) await addToFeed(feed);
   try { await refreshProfiles(be, [...authors].filter(Boolean)); } catch { /* namen later */ }
   return changedAny;
 }
@@ -467,4 +520,60 @@ export async function stopSharing(trip) {
   await be.removeAllFiles(trip.cloud.id);
   await be.deleteTrip(trip.cloud.id);
   await detach(trip);
+}
+
+// ---------- Meldingen in de app ----------
+// Alleen wijzigingen in reizen waar je zelf lid van bent komen hier terecht (je ontvangt nooit gegevens van andere reizen).
+export async function addToFeed(items) {
+  const list = await db.getKV('feed', []);
+  const have = new Set(list.map(x => x.id));
+  const fresh = items.filter(x => !have.has(x.id));
+  if (!fresh.length) return;
+  await db.setKV('feed', [...fresh, ...list].sort((a, b) => b.at - a.at).slice(0, 150));
+  events.dispatchEvent(new CustomEvent('feed', { detail: fresh }));
+}
+export const feed = () => db.getKV('feed', []);
+export async function unreadCount() { const read = await db.getKV('feedRead', 0); return (await feed()).filter(x => x.at > read).length; }
+export async function markFeedRead() { await db.setKV('feedRead', Date.now()); }
+
+// ---------- Pushmeldingen (ook als de app dicht is) ----------
+export const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const sameKey = (a, b) => a && b && a.byteLength === b.length && new Uint8Array(a).every((x, i) => x === b[i]);
+
+export async function pushState() {
+  if (!configured()) return 'unsupported';
+  if (!pushSupported()) return /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'ios-install' : 'unsupported';
+  if (Notification.permission === 'denied') return 'denied';
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = await reg?.pushManager.getSubscription();
+    return sub && (await db.getKV('pushOn', false)) ? 'on' : 'off';
+  } catch { return 'off'; }
+}
+
+export async function enablePush() {
+  if (!pushSupported()) throw new Error('Meldingen worden op dit toestel niet ondersteund.');
+  const be = await backend();
+  if (!(await be.user())) throw new Error('Log eerst in.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Meldingen zijn niet toegestaan. Zet ze aan in de instellingen van je toestel.');
+  const { key } = await be.invoke('notify', { action: 'key' });
+  const appKey = fromB64u(key);
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !sameKey(sub.options?.applicationServerKey, appKey)) { await sub.unsubscribe(); sub = null; }
+  sub ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
+  const j = sub.toJSON();
+  const clean = v => String(v || '').replace(/=+$/, '');
+  await be.registerPush(j.endpoint, clean(j.keys?.p256dh), clean(j.keys?.auth));
+  await db.setKV('pushOn', true);
+}
+
+export async function disablePush() {
+  await db.setKV('pushOn', false);
+  if (!pushSupported()) return;
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = await reg?.pushManager.getSubscription();
+  if (!sub) return;
+  try { await (await backend()).unregisterPush(sub.endpoint); } finally { await sub.unsubscribe().catch(() => {}); }
 }

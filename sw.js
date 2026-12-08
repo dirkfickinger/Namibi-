@@ -1,6 +1,6 @@
 // Service worker: maakt de app volledig offline beschikbaar.
 // Verhoog VERSION bij elke wijziging zodat geïnstalleerde apps de nieuwe versie ophalen.
-const VERSION = 'v9';
+const VERSION = 'v10';
 const SHELL = `shell-${VERSION}`;
 const TILES = 'tiles';
 const MAX_TILES = 3000; // ca. 50–80 MB aan bewaarde kaarttegels
@@ -18,6 +18,8 @@ const ASSETS = [
   'js/data/activities.js',
   'js/config.js',
   'js/cloud.js',
+  'js/weather.js',
+  'js/exif.js',
   'vendor/supabase/supabase.js',
   'vendor/leaflet/leaflet.js',
   'vendor/leaflet/leaflet.css',
@@ -114,4 +116,34 @@ self.addEventListener('message', e => {
   } else if (e.data?.type === 'precache') {
     e.waitUntil(precache().then(() => reply({ ok: true }), () => reply({ ok: false })));
   }
+});
+
+// Pushmeldingen van gedeelde reizen. De server stuurt alleen meldingen naar leden van de betreffende reis;
+// de inhoud is versleuteld voor dit toestel.
+self.addEventListener('push', e => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { /* lege of ongeldige melding */ }
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const w of wins) w.postMessage({ type: 'push' }); // open app: direct synchroniseren
+    await self.registration.showNotification(str(d.title, 80) || 'Namibië', {
+      body: str(d.body, 200) || 'Er is iets nieuws in een gedeelde reis.',
+      tag: str(d.tag, 80) || 'namibie', renotify: true,
+      icon: 'icons/icon-192.png', badge: 'icons/icon-192.png',
+      data: { url: /^#\/[A-Za-z0-9/_-]*$/.test(d.url || '') ? d.url : '#/meldingen' },
+    });
+  })());
+});
+
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  const target = new URL('./' + (e.notification.data?.url || '#/meldingen'), self.registration.scope).href;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const w of wins) {
+      if ('focus' in w) { await w.focus(); w.postMessage({ type: 'open', url: e.notification.data?.url || '#/meldingen' }); return; }
+    }
+    await self.clients.openWindow(target);
+  })());
 });

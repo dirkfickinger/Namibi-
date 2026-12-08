@@ -5,6 +5,8 @@ import { ACTIVITIES, ACT_CATS } from './data/activities.js';
 import { FACTS, SECTIONS, EMERGENCY, EMERGENCY_NOTE, PHRASES, PACKING, TIPS } from './data/info.js';
 import { BORDERS } from './data/borders.js';
 import * as cloud from './cloud.js';
+import { WEATHER_PLACES, describe as wxDescribe, fetchWeather } from './weather.js';
+import { readGps } from './exif.js';
 
 // ============ Beveiliging: niet in een frame laten draaien (clickjacking) ============
 if (window.top !== window.self) {
@@ -93,7 +95,7 @@ function confirmSheet(msg, okLabel = 'Verwijderen') {
 }
 
 // Fotokiezer voor formulieren
-function photoPicker(wrap, initial = []) {
+function photoPicker(wrap, initial = [], opts = {}) {
   const ids = [...initial];
   const added = [], removed = [];
   const render = () => {
@@ -107,7 +109,10 @@ function photoPicker(wrap, initial = []) {
     if (!files.length) return;
     toast(files.length > 1 ? `${files.length} foto's verwerken…` : 'Foto verwerken…');
     for (const f of files) {
-      try { const id = await savePhoto(f); ids.push(id); added.push(id); }
+      try {
+        if (opts.onGps) { const g = await readGps(f); if (g) opts.onGps(g); }
+        const id = await savePhoto(f); ids.push(id); added.push(id);
+      }
       catch { toast('Kon een foto niet lezen.'); }
     }
     $$('.toast').forEach(t => t.remove());
@@ -137,18 +142,57 @@ function getLocation() {
   });
 }
 
+// Locatie van een verhaal of waarneming: uit de foto, je huidige locatie of zelf aanwijzen op de kaart.
+const geoHtml = () => `<div class="row wrap" style="margin-top:6px;gap:6px"><button type="button" class="btn secondary sm" data-geo>📍 Huidige locatie</button><button type="button" class="btn secondary sm" data-geo-map>🗺️ Kies op kaart</button></div>
+    <div class="row small" style="margin-top:2px;min-height:30px"><span class="muted" data-geo-label style="flex:1"></span><button type="button" class="btn ghost sm" data-geo-clear hidden>✕ Wissen</button></div>`;
 function bindLocationButton(root, state) {
   const btn = $('[data-geo]', root);
-  if (!btn) return;
-  const label = $('[data-geo-label]', root);
-  const show = () => { label.textContent = state.lat ? `📍 ${state.lat}, ${state.lng}` : ''; };
+  if (!btn) return () => {};
+  const label = $('[data-geo-label]', root), clear = $('[data-geo-clear]', root), mapBtn = $('[data-geo-map]', root);
+  const show = () => {
+    const has = Number.isFinite(state.lat) && Number.isFinite(state.lng);
+    label.textContent = has ? `📍 ${state.lat}, ${state.lng}${state.src ? ` · ${state.src}` : ''}` : 'Nog geen locatie (nodig om het op de kaart te zien)';
+    if (clear) clear.hidden = !has;
+  };
   show();
   btn.onclick = async () => {
     btn.disabled = true; btn.textContent = 'Zoeken…';
-    try { Object.assign(state, await getLocation()); show(); }
+    try { Object.assign(state, await getLocation(), { src: 'huidige locatie' }); show(); }
     catch { toast('Locatie niet gevonden. Sta locatietoegang toe of probeer buiten.'); }
     btn.disabled = false; btn.textContent = '📍 Huidige locatie';
   };
+  if (mapBtn) mapBtn.onclick = async () => { const p = await pickOnMap(Number.isFinite(state.lat) ? state : null); if (p) { Object.assign(state, p, { src: 'gekozen op de kaart' }); show(); } };
+  if (clear) clear.onclick = () => { state.lat = undefined; state.lng = undefined; state.src = ''; show(); };
+  // Voor foto's met GPS: alleen invullen als er nog geen locatie is.
+  return g => { if (!Number.isFinite(state.lat)) { Object.assign(state, g, { src: 'uit de foto' }); show(); toast('📍 Plek overgenomen uit de foto'); } };
+}
+
+function pickOnMap(initial) {
+  return new Promise(resolve => {
+    let chosen = initial ? { lat: initial.lat, lng: initial.lng } : null, map = null;
+    const sh = openSheet(`<h2>🗺️ Waar was het?</h2>
+      <p class="small muted" style="margin-top:0">Tik op de plek waar je het dier zag of de foto nam. Zoom in voor meer precisie.</p>
+      <div id="pickMap" class="planmap" style="height:50vh;max-height:520px"></div>
+      <div class="small muted" id="pickLbl" style="margin-top:6px">Nog geen plek gekozen</div>
+      <div class="row" style="margin-top:12px"><span class="spacer"></span><button class="btn secondary" data-close>Annuleren</button><button class="btn" id="pickOk" ${chosen ? '' : 'disabled'}>Deze plek</button></div>`,
+    { onClose: r => { try { map?.remove(); } catch { /* al weg */ } resolve(r === 'ok' ? chosen : null); } });
+    $('#pickOk', sh.root).onclick = () => sh.close('ok');
+    (async () => {
+      try {
+        const m = await makeBaseMap($('#pickMap', sh.root), { cleanup: false });
+        map = m.map;
+        let marker = null;
+        const set = ll => {
+          chosen = { lat: +ll.lat.toFixed(5), lng: +ll.lng.toFixed(5) };
+          if (marker) marker.setLatLng(ll); else marker = m.L.marker(ll, { icon: m.L.divIcon({ className: 'pin', html: '🐾', iconSize: [26, 26], iconAnchor: [13, 13] }) }).addTo(map);
+          $('#pickLbl', sh.root).textContent = `📍 ${chosen.lat}, ${chosen.lng}`;
+          $('#pickOk', sh.root).disabled = false;
+        };
+        if (chosen) { set(m.L.latLng(chosen.lat, chosen.lng)); map.setView([chosen.lat, chosen.lng], 11); }
+        map.on('click', e => set(e.latlng));
+      } catch { $('#pickMap', sh.root).innerHTML = '<div class="empty">De kaart kon niet geladen worden.</div>'; }
+    })();
+  });
 }
 
 // ============ Data-toegang ============
@@ -257,15 +301,17 @@ function accountCardHtml(acc) {
 }
 
 route('/', async () => {
+  setTimeout(() => refreshHomeWeather(), 50);
   const [trip, sMap, animals, entries, visited, bookings] = await Promise.all([
     currentTrip(), sightingsByAnimal(), allAnimals(), db.all('entries'), db.getKV('visited', []), db.getKV('bookings', [])]);
   const t = todayISO();
   const got = animals.filter(a => sMap.has(a.id)).length;
   const photoCount = (await db.all('photos')).length;
   const acc = await accountSummary();
-  $('#topActions').innerHTML = acc
+  const unread = acc?.loggedIn ? await cloud.unreadCount() : 0;
+  $('#topActions').innerHTML = (acc?.loggedIn ? bellHtml(unread) : '') + (acc
     ? `<a class="icon-btn" href="#/account" aria-label="Mijn account">${acc.loggedIn ? `<span class="avatar sm">${initial(acc.name, acc.me.email)}</span>` : '👤'}</a>`
-    : `<a class="icon-btn" href="#/instellingen" aria-label="Instellingen">⚙️</a>`;
+    : `<a class="icon-btn" href="#/instellingen" aria-label="Instellingen">⚙️</a>`);
 
   let heroTitle = 'Welkom in Namibië', heroSub = 'Jouw reisgids, dagboek en dierencollectie – ook offline.', kicker = 'Land van de oneindige horizon';
   if (trip) {
@@ -300,6 +346,8 @@ route('/', async () => {
       ${todayStop.stop.nights === 0 && todayStop.next ? `<div class="small" style="margin-top:4px">Vandaag door naar ${esc(todayStop.next.name)} (ca. ${todayStop.stop.km} km)</div>` : ''}</a>` : ''}
     ${!todayStop && tonight ? `<a class="card tight row" href="#/ontdek/overnachten" style="text-decoration:none;color:inherit"><span style="font-size:1.6rem">🛏️</span><div><div class="small muted">Vannacht slaap je in</div><b>${esc(tonight.name)}</b>${tonight.place ? ` <span class="muted">· ${esc(tonight.place)}</span>` : ''}</div></a>` : ''}
 
+    <a class="card tight row" id="wxHome" href="#/weer" style="text-decoration:none;color:inherit">${wxHomeHtml(await db.getKV('weather', null), trip, todayStop)}</a>
+
     ${accountCardHtml(acc)}
 
     <div class="stats">
@@ -316,7 +364,7 @@ route('/', async () => {
       <a href="#/paklijst"><span class="ico">🎒</span>Paklijst</a>
       <a href="#/nood"><span class="ico">🆘</span>Nood</a>
       <a href="#/ontdek/kaart"><span class="ico">🧭</span>Kaart</a>
-      <a href="#/info/geld"><span class="ico">💱</span>Valuta</a>
+      <a href="#/weer"><span class="ico">🌤️</span>Weer</a>
     </div>
 
     <div class="card" style="background:var(--accent-soft);border-color:transparent">
@@ -455,7 +503,7 @@ route('/reis/:id', async id => {
       return `<article class="card entry" data-id="${esc(e.id)}">
         <div class="date">${day >= 1 && day <= total ? `Dag ${day} · ` : ''}${fmtDate(e.date)}</div>
         <h3 style="margin:2px 0 4px">${esc(e.title || 'Zonder titel')}</h3>
-        ${!isMine(e) ? `<div class="small" style="color:var(--sky)">✍️ ${esc(names[e.by] || 'Reisgenoot')}</div>` : ''}
+        ${!isMine(e) || e.editedBy ? `<div class="small" style="color:var(--sky)">✍️ ${esc(isMine(e) ? 'Jij' : names[e.by] || 'Reisgenoot')}${e.editedBy && e.editedBy !== e.by ? ` · bewerkt door ${esc(e.editedBy === ME?.id ? 'jou' : names[e.editedBy] || 'een reisgenoot')}` : ''}</div>` : ''}
         ${e.place || e.stay ? `<div class="small muted">${e.place ? `📍 ${esc(e.place)}` : ''}${e.place && e.stay ? ' · ' : ''}${e.stay ? `🛏️ ${esc(e.stay)}` : ''}${Number(e.km) > 0 ? ` · 🚙 ${esc(Number(e.km))} km` : ''}</div>` : ''}
         ${e.text ? `<div class="text" style="margin-top:8px">${esc(e.text)}</div>` : ''}
         ${e.photos?.length ? `<div class="photos">${e.photos.map(p => `<img data-photo="${esc(p)}" data-lb alt="">`).join('')}</div>` : ''}
@@ -513,6 +561,7 @@ route('/reis/:id/dieren', async id => {
         <div class="small muted">${spotted.length} ${spotted.length === 1 ? 'soort' : 'soorten'} · ${list.length} ${list.length === 1 ? 'waarneming' : 'waarnemingen'} · ${photoCount} ${photoCount === 1 ? 'foto' : "foto's"}</div></div>
         <b style="font-size:1.4rem;color:var(--accent)">${pct}%</b></div>
       <div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>
+      ${list.length ? `<a class="btn secondary sm" href="#/reis/${encodeURIComponent(trip.id)}/dieren/kaart" style="margin-top:10px">🗺️ Op de kaart met het reisplan</a>` : ''}
       ${isShared(trip) ? `<div class="note" style="margin-top:10px">👥 Gedeeld: iedereen in deze reis ziet hier alle dieren en foto's die de groep heeft gespot.</div>` : ''}
       ${people.size && isShared(trip) ? `<div class="who-chips">${[...people.values()].map(p => `<span>${esc(p.name)} · ${p.n}</span>`).join('')}</div>` : ''}
     </div>
@@ -548,6 +597,14 @@ route('/reis/:id/spot', async id => {
   };
   draw('');
   $('#q').focus();
+}, { tab: 'reis', parent: id => `#/reis/${encodeURIComponent(id)}/dieren` });
+
+route('/reis/:id/dieren/kaart', async id => {
+  const trip = await db.get('trips', id);
+  if (!trip) { location.hash = '#/reis'; return; }
+  setTitle(trip.name);
+  await animalMap({ sightings: await tripSightings(trip), routeTrip: trip, linkTrip: trip,
+    title: isShared(trip) ? '👥 Waar de groep dieren zag' : '🦁 Waar je dieren zag' });
 }, { tab: 'reis', parent: id => `#/reis/${encodeURIComponent(id)}/dieren` });
 
 route('/reis/:id/dieren/:animal', async (id, animalId) => {
@@ -594,7 +651,7 @@ function entryForm(trip, entry, prefillPlace = '') {
     <label class="f">Titel</label><input class="input" id="title" value="${esc(entry.title)}" placeholder="Bijv. Zonsopkomst bij Dune 45">
     <label class="f">Plaats</label><input class="input" id="place" value="${esc(entry.place)}" placeholder="Bijv. Sossusvlei" list="placeList">
     <datalist id="placeList">${ATTRACTIONS.map(a => `<option value="${esc(a.name)}">`).join('')}</datalist>
-    <div class="row" style="margin-top:6px"><button type="button" class="btn secondary sm" data-geo>📍 Huidige locatie</button><span class="small muted" data-geo-label></span></div>
+    ${geoHtml()}
     <label class="f">Verhaal</label><textarea class="input" id="text" placeholder="Wat heb je vandaag beleefd?">${esc(entry.text)}</textarea>
     <label class="f">Foto's</label><div class="photo-pick" id="pp"></div>
     <div class="row"><div style="flex:1"><label class="f">Overnachting</label><input class="input" id="stay" value="${esc(entry.stay || '')}" placeholder="Lodge / camping"></div>
@@ -603,13 +660,14 @@ function entryForm(trip, entry, prefillPlace = '') {
       ${isNew ? '' : '<button class="btn danger" id="del">Verwijderen</button>'}
       <span class="spacer"></span><button class="btn secondary" data-close>Annuleren</button><button class="btn" id="save">Opslaan</button></div>`,
     { onClose: r => { if (r !== 'ok') pp.cancel(); } });
-  const pp = photoPicker($('#pp', s.root), entry.photos || []);
-  bindLocationButton(s.root, geo);
+  const pp = photoPicker($('#pp', s.root), entry.photos || [], { onGps: g => setGeo(g) });
+  const setGeo = bindLocationButton(s.root, geo);
   $('#save', s.root).onclick = async () => {
     Object.assign(entry, {
       date: $('#date', s.root).value || t, title: $('#title', s.root).value.trim(), place: $('#place', s.root).value.trim(),
       text: $('#text', s.root).value, stay: $('#stay', s.root).value.trim(), km: $('#km', s.root).value, photos: pp.ids, lat: geo.lat, lng: geo.lng, updated: Date.now(),
     });
+    if (!isMine(entry)) entry.editedBy = ME?.id; // verhaal van een reisgenoot bewerkt: auteur blijft behouden
     await pp.commit();
     await db.put('entries', entry);
     await cloud.changed(entry.tripId, 'entry', entry.id, [...new Set([...oldPhotos, ...entry.photos])]);
@@ -654,6 +712,7 @@ route('/collectie', async () => {
       ${hasGroup ? `<div class="seg" style="grid-template-columns:1fr 1fr;margin-bottom:12px"><a href="#" data-scope="mine" class="${collScope === 'mine' ? 'active' : ''}">📖 Mijn boek</a><a href="#" data-scope="group" class="${collScope === 'group' ? 'active' : ''}">👥 Groepsboek</a></div>` : ''}
       <div class="row"><div style="font-size:2rem">📖</div><div style="flex:1"><b>${collScope === 'group' ? 'Ons groepsboek' : 'Mijn dierenboek'}</b><div class="small muted">${got} van ${animals.length} soorten verzameld</div></div><b style="font-size:1.4rem;color:var(--accent)">${pct}%</b></div>
       <div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>
+      <a class="btn secondary sm" href="#/collectie/kaart" style="margin-top:10px">🗺️ Bekijk waar je dieren zag</a>
       ${badges(got, sMap, animals)}
     </div>
     <div class="chips">${filters.map(([id, nm]) => `<button class="chip ${collFilter === id ? 'active' : ''}" data-f="${id}">${esc(nm)}</button>`).join('')}</div>`;
@@ -704,6 +763,13 @@ route('/collectie/nieuw', async () => {
     location.replace('#/collectie/' + a.id + '?spot');
   };
 }, { tab: 'collectie', title: 'Eigen soort', parent: '#/collectie' });
+
+route('/collectie/kaart', async () => {
+  const all = await db.all('sightings');
+  const group = collScope === 'group' && all.some(x => !isMine(x));
+  await animalMap({ sightings: all.filter(x => group || isMine(x)), routeTrip: await currentTrip(),
+    title: group ? '👥 Groepsboek op de kaart' : '📖 Waar je dieren zag' });
+}, { tab: 'collectie', title: 'Dierenkaart', parent: '#/collectie' });
 
 route('/collectie/:id', async rawId => {
   const [id, query] = rawId.split('?');
@@ -779,20 +845,21 @@ async function sightingForm(animal, s, opts = {}) {
     <label class="f">Datum</label><input class="input" type="date" id="date" value="${esc(s.date)}">
     <label class="f">Waar?</label><input class="input" id="place" value="${esc(s.place)}" placeholder="Bijv. Okaukuejo waterpoel" list="placeList2">
     <datalist id="placeList2">${ATTRACTIONS.map(a => `<option value="${esc(a.name)}">`).join('')}</datalist>
-    <div class="row" style="margin-top:6px"><button type="button" class="btn secondary sm" data-geo>📍 Huidige locatie</button><span class="small muted" data-geo-label></span></div>
+    ${geoHtml()}
     <label class="f">Notitie</label><textarea class="input" id="note" style="min-height:70px" placeholder="Bijv. moeder met 2 jongen bij zonsondergang">${esc(s.note)}</textarea>
     <div class="row" style="margin-top:18px">
       ${isNew ? '' : '<button class="btn danger" id="del">Verwijderen</button>'}
       <span class="spacer"></span><button class="btn secondary" data-close>Annuleren</button><button class="btn" id="save">${isNew ? 'Toevoegen aan boek' : 'Opslaan'}</button></div>`,
     { onClose: r => { if (r !== 'ok') pp.cancel(); } });
-  const pp = photoPicker($('#pp', sh.root), s.photos || []);
-  bindLocationButton(sh.root, geo);
+  const pp = photoPicker($('#pp', sh.root), s.photos || [], { onGps: g => setGeo(g) });
+  const setGeo = bindLocationButton(sh.root, geo);
   const sel = $('#tripSel', sh.root);
   const hint = () => { const t = editable.find(x => x.id === sel.value); $('#tripHint', sh.root).textContent = t?.cloud && !t.cloud.removed ? '👥 Iedereen in deze gedeelde reis ziet dit dier en je foto\'s.' : ''; };
   if (sel) { sel.onchange = hint; hint(); }
   $('#save', sh.root).onclick = async () => {
     if (sel) s.tripId = sel.value || undefined;
     Object.assign(s, { date: $('#date', sh.root).value || todayISO(), place: $('#place', sh.root).value.trim(), note: $('#note', sh.root).value.trim(), photos: pp.ids, lat: geo.lat, lng: geo.lng });
+    if (!isMine(s)) s.editedBy = ME?.id;
     await pp.commit();
     await db.put('sightings', s);
     await cloud.changed(s.tripId, 'sighting', s.id, [...new Set([...oldPhotos, ...s.photos])]);
@@ -1012,8 +1079,10 @@ async function makeBaseMap(el, opts = {}) {
     locBtn.addTo(map);
   }
   setTimeout(() => map.invalidateSize(), 100);
-  const prev = currentCleanup;
-  currentCleanup = () => { prev?.(); map.remove(); };
+  if (opts.cleanup !== false) {
+    const prev = currentCleanup;
+    currentCleanup = () => { prev?.(); try { map.remove(); } catch { /* al weg */ } };
+  }
   return { L, map };
 }
 
@@ -1026,6 +1095,85 @@ function drawRoute(L, map, plan, { fit = true, numbered = true } = {}) {
     L.marker([s.lat, s.lng], { icon }).addTo(map).bindPopup(`<b>${i + 1}. ${esc(s.name)}</b>${s.nights ? `<br>${s.nights} ${s.nights === 1 ? 'nacht' : 'nachten'}` : ''}`);
   });
   if (fit) map.fitBounds(L.latLngBounds(pts.map(s => [s.lat, s.lng])).pad(0.2), { maxZoom: 9 });
+}
+
+// Waar staat een waarneming? Exacte plek (foto/gps/kaart), anders geschat op basis van een bekende plaatsnaam.
+function placeFromName(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (n.length < 3) return null;
+  const all = [...ATTRACTIONS, ...TOWNS];
+  return all.find(p => p.name.toLowerCase() === n)
+    || all.find(p => n.includes(p.name.toLowerCase()) && p.name.length >= 4)
+    || all.find(p => p.name.toLowerCase().includes(n)) || null;
+}
+function sightingSpot(x) {
+  if (Number.isFinite(x.lat) && Number.isFinite(x.lng)) return { lat: x.lat, lng: x.lng, exact: true };
+  const p = placeFromName(x.place);
+  return p ? { lat: p.lat, lng: p.lng, exact: false } : null;
+}
+
+async function drawSightings(L, map, list, { trip = null, small = false, names = null } = {}) {
+  const animals = await allAnimals();
+  names ||= await cloud.profileNames();
+  const pts = [];
+  for (const x of list) {
+    const spot = sightingSpot(x);
+    if (!spot || (small && !spot.exact)) continue;
+    const a = animals.find(y => y.id === x.animalId);
+    const pid = x.photos?.[0];
+    const url = pid ? await photoURL(pid) : '';
+    const href = trip ? `#/reis/${encodeURIComponent(trip.id)}/dieren/${encodeURIComponent(x.animalId)}` : `#/collectie/${encodeURIComponent(x.animalId)}`;
+    const size = small ? 30 : 46;
+    const icon = L.divIcon({
+      className: `apin${spot.exact ? '' : ' approx'}${small ? ' sm' : ''}`, iconSize: [size, size], iconAnchor: [size / 2, size / 2],
+      html: url ? `<img src="${esc(url)}" alt="">` : `<span>${esc(a?.emoji || '🐾')}</span>`,
+    });
+    const who = x.by && !isMine(x) ? (names[x.by] || 'Reisgenoot') : (isShared(trip) ? 'Jij' : '');
+    L.marker([spot.lat, spot.lng], { icon, riseOnHover: true }).addTo(map).bindPopup(`<div class="apop">
+      ${url ? `<img src="${esc(url)}" alt="">` : ''}<b>${esc(a?.emoji || '🐾')} ${esc(a?.name || 'Dier')}</b>
+      <div>${esc(fmtDate(x.date))}${x.place ? ` · ${esc(x.place)}` : ''}</div>${who ? `<div>👤 ${esc(who)}</div>` : ''}
+      ${spot.exact ? '' : '<div><i>Plek geschat op basis van de plaatsnaam</i></div>'}<a href="${href}">Bekijk ›</a></div>`, { maxWidth: 220 });
+    pts.push([spot.lat, spot.lng]);
+  }
+  return pts;
+}
+
+async function animalMap({ sightings, routeTrip = null, linkTrip = null, title }) {
+  let showRoute = true;
+  try { showRoute = localStorage.getItem('amapRoute') !== 'off'; } catch { /* geen opslag */ }
+  const hasRoute = !!routeTrip?.plan?.length;
+  const spots = sightings.map(x => [x, sightingSpot(x)]);
+  const exact = spots.filter(([, p]) => p?.exact).length, approx = spots.filter(([, p]) => p && !p.exact).length;
+  const none = spots.filter(([, p]) => !p).map(([x]) => x);
+  const animals = await allAnimals();
+  const name = x => animals.find(a => a.id === x.animalId);
+  view.innerHTML = `
+    <div class="card tight">
+      <div class="row"><b style="flex:1">${esc(title)}</b>${hasRoute ? `<label class="small row" style="gap:6px;cursor:pointer"><input type="checkbox" id="showRoute" ${showRoute ? 'checked' : ''}> Reisplan</label>` : ''}</div>
+      <div class="small muted">${exact} op de precieze plek${approx ? ` · ${approx} geschat via de plaatsnaam` : ''}${none.length ? ` · ${none.length} zonder plek` : ''}</div>
+    </div>
+    <div id="amap" class="animalmap"><div class="empty">Kaart laden…</div></div>
+    <div class="row wrap small muted" style="margin-top:8px;gap:12px"><span>📸 Foto = precieze plek</span><span>◌ Gestippeld = geschat</span>${hasRoute ? `<span><span style="color:#8a3a12">- -</span> Reisplan ${esc(routeTrip.name)}</span>` : ''}</div>
+    ${!sightings.length ? '<div class="empty"><div class="big">🐾</div>Nog geen waarnemingen. Spot een dier en zet je locatie aan, of kies de plek op de kaart.</div>' : ''}
+    ${none.length ? `<div class="section-title"><h2>Nog zonder plek</h2><span class="small muted">${none.length}</span></div>
+      <p class="small muted" style="margin-top:0">Tik op een waarneming om een plek toe te voegen (huidige locatie of kiezen op de kaart).</p>
+      <div class="list">${none.slice(0, 50).map(x => `<div class="list-item" data-s="${esc(x.id)}"><span class="lead">${esc(name(x)?.emoji || '🐾')}</span>
+        <div class="body"><div class="title">${esc(name(x)?.name || 'Dier')}</div><div class="sub">${esc(fmtDate(x.date))}${x.place ? ` · ${esc(x.place)}` : ''}</div></div><span class="chev">›</span></div>`).join('')}</div>` : ''}`;
+  $('#showRoute')?.addEventListener('change', e => { try { localStorage.setItem('amapRoute', e.target.checked ? 'on' : 'off'); } catch { /* */ } rerender(); });
+  $$('[data-s]').forEach(el => el.onclick = async () => {
+    const x = sightings.find(y => y.id === el.dataset.s);
+    const tr = x.tripId ? await db.get('trips', x.tripId) : null;
+    if (!canEditItem(tr, x)) return toast('Je mag deze waarneming niet bewerken.');
+    sightingForm(name(x) || { id: x.animalId, name: 'Dier', emoji: '🐾' }, x, { trip: tr, onSaved: () => rerender() });
+  });
+  let L, map;
+  try { ({ L, map } = await makeBaseMap($('#amap'))); } catch {
+    $('#amap').innerHTML = '<div class="empty"><div class="big">🗺️</div>De kaart kon niet geladen worden.</div>';
+    return;
+  }
+  const pts = await drawSightings(L, map, sightings, { trip: linkTrip });
+  if (hasRoute && showRoute) { drawRoute(L, map, routeTrip.plan, { fit: false }); pts.push(...routeTrip.plan.filter(x => Number.isFinite(x.lat)).map(x => [x.lat, x.lng])); }
+  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.15), { maxZoom: 11 });
 }
 
 // Herteken zonder naar boven te springen (prettig bij het aanpassen van het plan).
@@ -1130,6 +1278,7 @@ route('/reis/:id/plan', async id => {
       <div class="card tight mapcard">
         <div class="row"><b>🗺️ Routekaart</b><span class="spacer"></span><button class="btn ghost sm" id="toggleMap" aria-expanded="${showMap}">${showMap ? 'Verbergen' : 'Tonen'}</button></div>
         <div id="planMap" class="planmap" ${showMap ? '' : 'hidden'}></div>
+        <div class="row wrap small muted" style="margin-top:6px;gap:10px"><span><span style="color:#8a3a12">- -</span> Route</span><span>🐾 Dieren uit jullie dierenboek</span><a href="#/reis/${encodeURIComponent(trip.id)}/dieren/kaart">Dierenkaart ›</a><a href="#/weer">🌤️ Weer onderweg ›</a></div>
       </div>
       <p class="small muted" style="margin:0 2px 12px">Afstanden en rijtijden zijn schattingen (hemelsbreed × ${String(ROAD_FACTOR).replace('.', ',')}, gemiddeld ${AVG_KMH} km/u).</p>
       <div class="timeline">${sched.map((s, i) => {
@@ -1198,7 +1347,11 @@ route('/reis/:id/plan', async id => {
     if (!el) return null;
     if (el.hidden) { showMap = true; el.hidden = false; const b = $('#toggleMap'); if (b) { b.textContent = 'Verbergen'; b.setAttribute('aria-expanded', true); } }
     if (mapRef.map) { mapRef.map.invalidateSize(); return mapRef.map; }
-    try { const { L, map } = await makeBaseMap(el); Object.assign(mapRef, { L, map }); drawRoute(L, map, plan); return map; }
+    try {
+      const { L, map } = await makeBaseMap(el); Object.assign(mapRef, { L, map }); drawRoute(L, map, plan);
+      await drawSightings(L, map, await tripSightings(trip), { trip, small: true });
+      return map;
+    }
     catch { el.innerHTML = '<div class="empty">De kaart kon niet geladen worden.</div>'; return null; }
   };
   if (plan.length && showMap) await mapRef.ensure();
@@ -1400,7 +1553,8 @@ let ME = null;
 async function refreshMe() { ME = await cloud.currentUser(); return ME; }
 const isMine = x => !x?.by || x.by === ME?.id;
 const canEditTrip = trip => !trip?.cloud || trip.cloud.removed || trip.cloud.role !== 'viewer';
-const canEditItem = (trip, x) => !trip?.cloud || trip.cloud.removed || trip.cloud.role === 'owner' || (trip.cloud.role === 'editor' && isMine(x));
+// Iedereen met bewerkrechten in een gedeelde reis mag elk verhaal, elke waarneming en elke foto bewerken.
+const canEditItem = (trip, x) => canEditTrip(trip);
 const roleLabel = r => ({ owner: 'Eigenaar', editor: 'Mag bewerken', viewer: 'Mag alleen bekijken' }[r] || r);
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
@@ -1492,6 +1646,8 @@ route('/account', async () => {
     ${shared.length ? `<div class="list">${shared.map(t => `<a class="list-item" href="#/reis/${encodeURIComponent(t.id)}/samen"><span class="lead">👥</span><div class="body">
       <div class="title">${esc(t.name)}</div><div class="sub">${esc(roleLabel(t.cloud.role))}${t.cloud.removed ? ' · niet meer gedeeld' : ''}</div></div><span class="chev">›</span></a>`).join('')}</div>`
       : '<div class="card tight small muted">Nog geen gedeelde reizen. Open een reis en kies het tabblad "👥 Samen", of open een uitnodiging die je hebt gekregen.</div>'}
+    <div class="section-title"><h2>Meldingen</h2><a class="small" href="#/meldingen">Bekijk alle ›</a></div>
+    <div class="card tight" id="pushCard">${pushCardHtml(await cloud.pushState())}</div>
     <div class="section-title"><h2>Mijn bijdragen</h2></div>
     <div class="stats" style="margin-top:0">
       <div class="stat"><b>${myEntries}</b><span>Verhalen gedeeld</span></div>
@@ -1510,6 +1666,7 @@ route('/account', async () => {
     try { await cloud.setDisplayName($('#dn').value); toast('Naam opgeslagen ✓'); await afterLogin(); }
     catch (err) { toast(err.message || 'Opslaan mislukt', 4000); }
   };
+  bindPushCard();
   $('#syncBtn').onclick = async () => { await syncNow(); await rerender(); };
   $('#logout').onclick = async () => {
     if (!(await confirmSheet('Uitloggen? Gedeelde reizen blijven op dit toestel, maar worden niet meer bijgewerkt tot je weer inlogt.', 'Uitloggen'))) return;
@@ -1710,10 +1867,185 @@ function startCloud() {
   setInterval(kick, 90000);
   cloud.events.addEventListener('changed', () => {
     if ($('.sheet-backdrop') || document.body.classList.contains('locked')) return;
+    if (document.activeElement?.matches?.('#view input, #view textarea, #view select')) return; // niet storen tijdens typen
     rerender();
+  });
+  cloud.events.addEventListener('feed', e => localNotify(e.detail));
+  // Bericht van de service worker: er kwam een pushmelding binnen of erop is getikt.
+  navigator.serviceWorker?.addEventListener('message', e => {
+    if (e.data?.type === 'push') cloud.scheduleSync(300);
+    if (e.data?.type === 'open' && /^#\/[A-Za-z0-9/_-]*$/.test(e.data.url || '')) location.hash = e.data.url;
   });
   refreshMe().then(kick);
 }
+
+// ============ Weer ============
+const wxT = v => (v === null || v === undefined ? '–' : `${Math.round(v)}°`);
+function wxHomeHtml(cache, trip, todayStop) {
+  const at = todayStop?.stop ? `stop:${todayStop.stop.id}` : 'windhoek';
+  const w = cache?.data?.[at] || cache?.data?.windhoek;
+  const where = cache?.data?.[at] && todayStop?.stop ? todayStop.stop.name : 'Windhoek';
+  if (!w?.current || w.current.temp === null) return `<span style="font-size:1.6rem">🌤️</span><div style="flex:1"><b>Weer in Namibië</b><div class="small muted">Bekijk het actuele weer en de verwachting</div></div><span class="chev">›</span>`;
+  const [ico, txt] = wxDescribe(w.current.code);
+  const d = w.daily?.[0];
+  return `<span style="font-size:1.9rem">${ico}</span><div style="flex:1;min-width:0"><div class="small muted">Weer nu in ${esc(where)}</div>
+    <b>${wxT(w.current.temp)} · ${esc(txt)}</b>${d ? `<div class="small muted">Vandaag ${wxT(d.min)} – ${wxT(d.max)}${d.rain ? ` · 💧 ${d.rain}%` : ''} · bijgewerkt ${esc(fmtAgo(cache.at))}</div>` : ''}</div><span class="chev">›</span>`;
+}
+async function weatherPoints() {
+  const pts = WEATHER_PLACES.map(p => ({ key: p.id, lat: p.lat, lng: p.lng }));
+  const trip = await currentTrip();
+  const stops = [];
+  if (trip?.plan?.length) {
+    const t = todayISO(), until = addDays(t, 13);
+    for (const st of planSchedule(trip, trip.plan)) {
+      if (st.leave < t || st.arrive > until || !Number.isFinite(st.lat)) continue;
+      stops.push(st);
+      pts.push({ key: `stop:${st.id}`, lat: st.lat, lng: st.lng });
+    }
+  }
+  return { pts: pts.slice(0, 25), stops, trip };
+}
+async function refreshHomeWeather() {
+  try {
+    const { pts, trip } = await weatherPoints();
+    const w = await fetchWeather(pts);
+    const el = $('#wxHome');
+    const t = todayISO();
+    if (el && w) el.innerHTML = wxHomeHtml(w, trip, trip && t >= trip.start && t <= trip.end ? stopOnDate(trip, t) : null);
+  } catch { /* geen weer: kaart blijft staan */ }
+}
+const wxDay = d => { const [ico, txt] = wxDescribe(d.code); return `<div class="wxday" title="${esc(txt)}"><div class="small muted">${esc(fmtDate(d.date, { weekday: 'short', day: 'numeric' }))}</div><div style="font-size:1.4rem">${ico}</div><b>${wxT(d.max)}</b><div class="small muted">${wxT(d.min)}</div>${d.rain ? `<div class="small" style="color:var(--sky)">💧${d.rain}%</div>` : ''}</div>`; };
+
+route('/weer', async () => {
+  const { pts, stops, trip } = await weatherPoints();
+  let w = await db.getKV('weather', null), err = '';
+  view.innerHTML = '<div class="empty"><div class="big">🌤️</div>Weer ophalen…</div>';
+  try { w = await fetchWeather(pts, { force: sessionStorage.getItem('wxForce') === '1' }); } catch (e) { err = e.message; }
+  sessionStorage.removeItem('wxForce');
+  if (!w) {
+    view.innerHTML = `<div class="empty"><div class="big">🌥️</div>${navigator.onLine ? 'Het weer kon niet worden opgehaald. Probeer het later opnieuw.' : '📴 Je bent offline en er is nog geen weer bewaard. Open dit scherm een keer met internet.'}<br><button class="btn secondary" id="wxRetry" style="margin-top:12px">Opnieuw proberen</button></div>`;
+    $('#wxRetry').onclick = () => { sessionStorage.setItem('wxForce', '1'); render(); };
+    return;
+  }
+  const t = todayISO();
+  const stopHtml = stops.map(st => {
+    const days = (w.data[`stop:${st.id}`]?.daily || []).filter(d => d.date >= st.arrive && d.date <= (st.nights ? addDays(st.leave, -1) : st.arrive) && d.date >= t).slice(0, 4);
+    if (!days.length) return '';
+    return `<div class="card tight"><div class="row"><b style="flex:1">📍 ${esc(st.name)}</b><span class="small muted">${esc(fmtDate(st.arrive, { day: 'numeric', month: 'short' }))}${st.nights > 1 ? ` – ${esc(fmtDate(addDays(st.leave, -1), { day: 'numeric', month: 'short' }))}` : ''}</span></div>
+      <div class="wxrow">${days.map(wxDay).join('')}</div></div>`;
+  }).join('');
+  const placeHtml = WEATHER_PLACES.map(pl => {
+    const x = w.data[pl.id];
+    if (!x?.current) return '';
+    const [ico, txt] = wxDescribe(x.current.code);
+    const d0 = x.daily?.[0];
+    return `<details class="card tight wxplace"><summary class="row" style="cursor:pointer;list-style:none">
+        <span style="font-size:1.7rem;width:36px;text-align:center">${ico}</span>
+        <div style="flex:1;min-width:0"><b>${esc(pl.name)}</b><div class="small muted">${esc(txt)}${d0 ? ` · ${wxT(d0.min)} – ${wxT(d0.max)}` : ''}</div></div>
+        <b style="font-size:1.3rem">${wxT(x.current.temp)}</b></summary>
+      <div class="small muted" style="margin-top:8px">Gevoel ${wxT(x.current.feels)} · 💨 ${x.current.wind === null ? '–' : Math.round(x.current.wind)} km/u · 💧 luchtvochtigheid ${x.current.hum ?? '–'}%${d0?.uv !== null && d0?.uv !== undefined ? ` · ☀️ UV ${Math.round(d0.uv)}` : ''}</div>
+      <div class="wxrow">${(x.daily || []).slice(0, 7).map(wxDay).join('')}</div></details>`;
+  }).join('');
+  view.innerHTML = `
+    <div class="card tight"><div class="row"><div style="flex:1"><b>🌤️ Actueel weer in Namibië</b>
+      <div class="small muted">Bijgewerkt ${esc(fmtAgo(w.at))}${w.offline ? ' · 📴 bewaarde gegevens' : ''}</div></div>
+      <button class="btn secondary sm" id="wxRefresh" ${navigator.onLine ? '' : 'disabled'}>🔄 Vernieuwen</button></div>
+      ${err && w.offline ? `<div class="small muted" style="margin-top:6px">Nieuw weer ophalen lukte niet; je ziet de laatst bewaarde gegevens.</div>` : ''}</div>
+    ${stopHtml ? `<div class="section-title"><h2>Onderweg volgens je reisplan</h2>${trip ? `<a class="small" href="#/reis/${encodeURIComponent(trip.id)}/plan">Reisplan ›</a>` : ''}</div>${stopHtml}` : ''}
+    <div class="section-title"><h2>Nu in Namibië</h2><span class="small muted">Tik voor 7 dagen</span></div>
+    ${placeHtml}
+    <div class="card tight small" style="margin-top:12px"><b>💡 Goed om te weten</b><ul style="margin:6px 0 0;padding-left:18px">
+      <li>In de woestijn kan het overdag heet zijn en 's nachts flink afkoelen – neem een warme laag mee.</li>
+      <li>Aan de kust (Swakopmund, Lüderitz) is het vaak koel en mistig door de koude Benguelastroom.</li>
+      <li>Regen valt vooral van november tot april, meestal als korte, hevige onweersbuien in het noorden en oosten.</li></ul></div>
+    <p class="small muted" style="text-align:center;margin-top:12px">Weergegevens: <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0). Alleen vaste plaatsen en de stops uit je reisplan worden opgevraagd – nooit je eigen locatie.</p>`;
+  $('#wxRefresh').onclick = () => { sessionStorage.setItem('wxForce', '1'); render(); };
+}, { tab: 'info', title: 'Weer', parent: '#/info' });
+
+// ============ Meldingen ============
+const bellHtml = n => `<a class="icon-btn bell" href="#/meldingen" aria-label="Meldingen${n ? ` (${n} nieuw)` : ''}">🔔${n ? `<span class="badge">${n > 9 ? '9+' : n}</span>` : ''}</a>`;
+
+function feedText(ev, animals) {
+  const q = v => `“${v}”`;
+  if (ev.kind === 'plan') {
+    const names = (ev.names || []).map(q).join(', ');
+    return ev.action === 'add' ? `voegde ${names} toe aan het reisplan` : ev.action === 'remove' ? `haalde ${names} uit het reisplan` : 'paste het reisplan aan';
+  }
+  if (ev.kind === 'entry') return ev.action === 'add' ? `schreef een nieuw verhaal${ev.title ? `: ${q(ev.title)}` : ''}` : `bewerkte het verhaal${ev.title ? ` ${q(ev.title)}` : ''}`;
+  if (ev.kind === 'sighting') {
+    const a = animals.find(x => x.id === ev.animalId);
+    const nm = a ? `${a.emoji} ${a.name}` : 'een dier';
+    return ev.action === 'add' ? `spotte ${nm}${ev.photos ? ` (${ev.photos} ${ev.photos === 1 ? 'foto' : "foto's"})` : ''}` : `bewerkte de waarneming van ${nm}`;
+  }
+  return 'werkte de reis bij';
+}
+function feedHref(ev) {
+  const base = `#/reis/${encodeURIComponent(ev.tripId)}`;
+  return ev.kind === 'plan' ? `${base}/plan` : ev.kind === 'sighting' && ev.animalId ? `${base}/dieren/${encodeURIComponent(ev.animalId)}` : base;
+}
+
+function pushCardHtml(state) {
+  const txt = {
+    on: ['🔔 Meldingen staan <b>aan</b> op dit toestel.', 'Je krijgt een melding als een reisgenoot iets toevoegt aan het reisplan, het dagboek of het dierenboek – alleen van reizen waar je zelf aan meedoet.', '<button class="btn secondary sm" id="pushOff">Uitzetten</button>'],
+    off: ['🔕 Meldingen staan uit op dit toestel.', 'Zet ze aan om een seintje te krijgen als een reisgenoot iets toevoegt – ook als de app dicht is. Alleen van reizen waar je zelf aan meedoet.', '<button class="btn sm" id="pushOn">🔔 Meldingen aanzetten</button>'],
+    denied: ['🔕 Meldingen zijn geblokkeerd.', 'Sta meldingen voor deze app toe in de instellingen van je toestel en kom daarna hier terug.', ''],
+    'ios-install': ['📲 Eerst op je beginscherm zetten', 'Op iPhone werken meldingen alleen in de app op je beginscherm: tik in Safari op Deel → "Zet op beginscherm", open de app daar en zet meldingen aan. (iOS 16.4 of nieuwer)', ''],
+    unsupported: ['🔕 Pushmeldingen worden in deze browser niet ondersteund.', 'Nieuwe dingen van je reisgenoten zie je wel in de app onder 🔔.', ''],
+  }[state] || ['', '', ''];
+  return `<div>${txt[0]}</div><div class="small muted" style="margin-top:4px">${txt[1]}</div>${txt[2] ? `<div style="margin-top:8px">${txt[2]}</div>` : ''}`;
+}
+function bindPushCard() {
+  const card = $('#pushCard');
+  if (!card) return;
+  const refresh = async () => { card.innerHTML = pushCardHtml(await cloud.pushState()); bindPushCard(); };
+  $('#pushOn', card)?.addEventListener('click', async e => {
+    e.target.disabled = true; e.target.textContent = 'Bezig…';
+    try { await cloud.enablePush(); toast('Meldingen staan aan ✓'); } catch (err) { toast(err.message || 'Aanzetten mislukt', 5000); }
+    refresh();
+  });
+  $('#pushOff', card)?.addEventListener('click', async e => {
+    e.target.disabled = true;
+    try { await cloud.disablePush(); toast('Meldingen staan uit'); } catch { toast('Uitgezet op dit toestel'); }
+    refresh();
+  });
+}
+
+// Melding van het toestel zelf als de app op de achtergrond openstaat en pushmeldingen uit staan.
+async function localNotify(items) {
+  try {
+    if (!items?.length || !document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+    if ((await cloud.pushState()) === 'on') return; // de server stuurt al een melding
+    const [names, animals] = await Promise.all([cloud.profileNames(), allAnimals()]);
+    const ev = items[0];
+    const reg = await navigator.serviceWorker?.getRegistration();
+    const body = `${names[ev.who] || 'Een reisgenoot'} ${feedText(ev, animals)}${items.length > 1 ? ` (+${items.length - 1})` : ''}`;
+    reg?.showNotification('Gedeelde reis bijgewerkt', { body, tag: 'feed', icon: 'icons/icon-192.png', data: { url: '#/meldingen' } });
+  } catch { /* niet belangrijk */ }
+}
+
+route('/meldingen', async () => {
+  if (!cloud.configured() || !(await refreshMe())) {
+    view.innerHTML = `<div class="empty"><div class="big">🔔</div>Meldingen gaan over gedeelde reizen. <a href="#/account">Log in</a> om samen te reizen.</div>`;
+    return;
+  }
+  const [items, read, names, animals, allTrips, state] = await Promise.all([cloud.feed(), db.getKV('feedRead', 0), cloud.profileNames(), allAnimals(), db.all('trips'), cloud.pushState()]);
+  const tripsById = new Map(allTrips.filter(x => x.cloud && !x.cloud.removed).map(x => [x.id, x]));
+  const list = items.filter(x => tripsById.has(x.tripId));
+  await cloud.markFeedRead();
+  const day = ts => new Date(ts).toLocaleDateString('nl-NL', { weekday: 'long', day: 'numeric', month: 'long' });
+  let last = '';
+  view.innerHTML = `
+    <div class="card tight" id="pushCard">${pushCardHtml(state)}</div>
+    ${list.length ? list.map(ev => {
+      const d = day(ev.at), head = d !== last ? `<div class="section-title"><h3 style="margin:0">${esc(d)}</h3></div>` : '';
+      last = d;
+      const tr = tripsById.get(ev.tripId);
+      return `${head}<a class="list-item${ev.at > read ? ' unread' : ''}" href="${feedHref(ev)}"><span class="avatar sm">${initial(names[ev.who] || '?')}</span>
+        <div class="body"><div class="title" style="white-space:normal"><b>${esc(names[ev.who] || 'Een reisgenoot')}</b> ${esc(feedText(ev, animals))}</div>
+        <div class="sub">${esc(tr.name)} · ${esc(new Date(ev.at).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' }))}</div></div><span class="chev">›</span></a>`;
+    }).join('') : `<div class="empty"><div class="big">🔔</div>Nog geen meldingen. Hier zie je wat je reisgenoten toevoegen aan jullie gedeelde reizen.</div>`}`;
+  bindPushCard();
+}, { tab: 'home', title: 'Meldingen', parent: '#/' });
 
 // ============ INFO ============
 route('/info', async () => {
@@ -1722,6 +2054,7 @@ route('/info', async () => {
     <div class="card"><h2>🇳🇦 Namibië in het kort</h2><dl class="facts">${FACTS.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl></div>
     ${converterHtml(rate)}
     <div class="list">
+      <a class="list-item" href="#/weer"><span class="lead">🌤️</span><div class="body"><div class="title">Weer in Namibië</div><div class="sub">Actueel weer en verwachting, ook voor je reisplan</div></div><span class="chev">›</span></a>
       <a class="list-item" href="#/paklijst"><span class="lead">🎒</span><div class="body"><div class="title">Paklijst</div><div class="sub">Afvinken wat je hebt ingepakt</div></div><span class="chev">›</span></a>
       <a class="list-item" href="#/account"><span class="lead">👥</span><div class="body"><div class="title">Samen reizen</div><div class="sub">Account en reizen delen met je reisgenoten</div></div><span class="chev">›</span></a>
       <a class="list-item" href="#/nood"><span class="lead">🆘</span><div class="body"><div class="title">Noodnummers & contacten</div><div class="sub">Politie, ambassade, je eigen contacten</div></div><span class="chev">›</span></a>
@@ -1845,7 +2178,9 @@ route('/instellingen', async () => {
       <ul class="small">
         <li>Geen tracking of advertenties. Je gegevens blijven op dit toestel, behalve een back-up die jij zelf deelt en reizen die je bewust deelt met reisgenoten.</li>
         <li>Gedeelde reizen worden <b>end-to-end versleuteld</b> opgeslagen bij Supabase (EU): de server kan inhoud en foto's niet lezen; alleen je e-mailadres, naam en wie lid is van welke reis zijn er bekend.</li>
-        <li>Bij het opslaan van foto's worden verborgen gegevens (EXIF) zoals GPS-locatie en toestelinformatie verwijderd.</li>
+        <li>Bij het opslaan van foto's worden verborgen gegevens (EXIF) zoals GPS-locatie en toestelinformatie verwijderd. Bij een waarneming of verhaal wordt alleen de plek uit de foto overgenomen, zodat je hem op de kaart ziet – die kun je altijd wissen.</li>
+        <li>Het weer wordt opgehaald bij Open-Meteo voor vaste plaatsen en de stops uit je reisplan; je eigen locatie wordt nooit verstuurd.</li>
+        <li>Meldingen krijg je alleen van reizen waar je zelf lid van bent. Ze bevatten alleen de naam van je reisgenoot en het soort wijziging, nooit de inhoud.</li>
         <li>Je locatie wordt alleen opgevraagd als je zelf op "📍 Huidige locatie" tikt.</li>
         <li>Alleen bij gebruik van de online kaart, "Route" of 🔎 maakt je toestel verbinding met OpenStreetMap, Google of Apple. Die zien dan welk gebied of welke plek je bekijkt.</li>
       </ul>
