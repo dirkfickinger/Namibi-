@@ -6,7 +6,9 @@ Handig in de woestijn zonder bereik (zie *Offline gebruik* hieronder).
 
 ## Functies
 
-- **🏠 Home**: aftellen naar je reis of "Dag 8 van 21", waar je vannacht slaapt, tip van de dag en snelle acties.
+- **🏠 Home**: aftellen naar je reis of "Dag 8 van 21", waar je vannacht slaapt, het weer, snelle acties en een
+  **tijdlijn** van wat er is gebeurd in je gedeelde reizen: wie welk verhaal schreef, welk dier spotte (met foto's) of het
+  reisplan aanpaste. Tik op een moment om het te openen.
 - **🗺️ Reisplanner**: stippel je eigen route uit met stops uit 59 bezienswaardigheden en 39 plaatsen, een eigen locatie of een punt op de kaart.
   Per stop stel je het aantal nachten, de overnachting en notities in. De app berekent de datums, geschatte afstanden en rijtijden,
   waarschuwt voor lange rijdagen, tekent de route op de (offline) kaart en kan de route openen in Google Maps.
@@ -14,8 +16,9 @@ Handig in de woestijn zonder bereik (zie *Offline gebruik* hieronder).
 - **🎯 Activiteiten**: bijna 50 activiteiten (ballonvaart, kajakken tussen robben, neushoorns spoorzoeken, sandboarden, trektochten,
   cultuur en meer) met duur, prijsindicatie, beste tijd en tips. Zet ze op je wensenlijst of direct in je reisplan.
 - **👥 Samen reizen**: deel een reis met je reisgenoten. Jullie maken samen het reisplan en delen verhalen, foto's
-  en dierwaarnemingen. Elke reis heeft een eigen **🦁 Dieren**-tabblad: bij een gedeelde reis ziet iedereen
-  direct welke dieren de groep heeft gespot, met foto's en wie ze zag. Uitnodigen gaat met een eenmalige link. Rollen: eigenaar,
+  en dierwaarnemingen. Je vindt ze onder **👥 Gedeelde reizen** in het menu. Elke reis heeft een eigen
+  **🦁 Dieren**-tabblad met het volledige dierenboek: iedereen ziet welke dieren de groep al heeft gespot (met foto's en
+  wie ze zag) en welke nog gevonden moeten worden (filter *Nog te vinden*). Uitnodigen gaat met een eenmalige link. Rollen: eigenaar,
   bewerken of alleen bekijken. Iedereen met bewerkrechten kan elk verhaal, elke waarneming en elke foto in de reis
   aanpassen (de oorspronkelijke auteur blijft zichtbaar, met "bewerkt door …"). Alles is **end-to-end versleuteld**:
   de server kan de inhoud niet lezen.
@@ -24,12 +27,15 @@ Handig in de woestijn zonder bereik (zie *Offline gebruik* hieronder).
   is (iPhone: vanaf iOS 16.4, app op het beginscherm). Wie geen lid is van de reis, krijgt nooit een melding.
 - **🌤️ Weer**: actueel weer en een verwachting van 7–14 dagen voor 11 plekken in Namibië én voor de stops uit je
   reisplan (via Open-Meteo, zonder account). Het laatst opgehaalde weer blijft offline zichtbaar.
-- **👤 Mijn account**: op het startscherm zie je je naam, e-mail, gedeelde reizen en synchronisatiestatus;
-  de accountpagina toont ook je bijdragen en privacy-instellingen.
+- **👤 Mijn account**: via je initiaal rechtsboven: naam, e-mail, gedeelde reizen, synchronisatiestatus, je bijdragen
+  en privacy-instellingen.
 - **📔 Reisdagboek**: maak een reis aan en leg per dag verhalen vast met foto's, plaats, GPS-locatie, overnachting en gereden km.
 - **🦁 Dierencollectie**: een verzamelboek met 76 Namibische diersoorten (zoogdieren, vogels, zeedieren, reptielen).
   Fotografeer een dier en het vakje kleurt in met jouw foto. Verder: zeldzaamheidssterren, weetjes, waar je het dier kunt zien, badges
   (o.a. *Grote Vijf*), meerdere waarnemingen per dier, een omslagfoto kiezen en eigen soorten toevoegen.
+  **🔎 Voorbeeldfoto**: tik op een dier dat je nog niet hebt en je ziet een voorbeeldfoto (van Wikipedia), zodat je
+  weet waar je naar moet zoeken. Bekeken foto's blijven offline beschikbaar; via Instellingen download je ze allemaal vooraf.
+  Daarbij wordt alleen de naam van de diersoort opgevraagd.
   **🗺️ Dierenkaart**: zie op de kaart van Namibië waar je elk dier zag, met je foto als speld – samen met de route
   uit je reisplan. De plek komt uit de GPS van de foto (als die erin zit), je huidige locatie of een punt dat je op de
   kaart aanwijst. Oudere waarnemingen met alleen een plaatsnaam worden geschat weergegeven.

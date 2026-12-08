@@ -7,6 +7,7 @@ import { BORDERS } from './data/borders.js';
 import * as cloud from './cloud.js';
 import { WEATHER_PLACES, describe as wxDescribe, fetchWeather } from './weather.js';
 import { readGps } from './exif.js';
+import { fillRefImage, downloadAll as downloadRefImages } from './refimg.js';
 
 // ============ Beveiliging: niet in een frame laten draaien (clickjacking) ============
 if (window.top !== window.self) {
@@ -287,17 +288,71 @@ async function accountSummary() {
   const [name, all, last, pending] = await Promise.all([cloud.myDisplayName(), db.all('trips'), db.getKV('lastSync', 0), cloud.pendingCount()]);
   return { loggedIn: true, me, name, shared: all.filter(t => t.cloud && !t.cloud.removed).length, last, pending };
 }
-function accountCardHtml(acc) {
-  if (!acc) return '';
-  if (!acc.loggedIn) return `<a class="card tight row" href="#/account" style="text-decoration:none;color:inherit">
-      <span class="avatar" style="background:var(--surface-2);color:var(--text)">👤</span>
-      <div style="flex:1;min-width:0"><b>Mijn account</b><div class="small muted">Log in om reizen, plannen en dierenfoto's te delen met je reisgenoten.</div></div><span class="chev">›</span></a>`;
-  return `<a class="card tight row" href="#/account" style="text-decoration:none;color:inherit">
-      <span class="avatar">${initial(acc.name, acc.me.email)}</span>
-      <div style="flex:1;min-width:0"><b>${esc(acc.name || 'Mijn account')}</b>
-        <div class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(acc.me.email || '')}</div>
-        <div class="small">👥 ${acc.shared} ${acc.shared === 1 ? 'gedeelde reis' : 'gedeelde reizen'} · 🔄 ${esc(fmtAgo(acc.last))}${acc.pending ? ` · ⏳ ${acc.pending} te versturen` : ''}</div></div>
-      <span class="chev">›</span></a>`;
+// ---- Tijdlijn op het beginscherm: wat er is gebeurd in je gedeelde reizen ----
+const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
+function dayLabel(ts) {
+  const now = Date.now();
+  if (sameDay(ts, now)) return 'Vandaag';
+  if (sameDay(ts, now - 864e5)) return 'Gisteren';
+  return new Date(ts).toLocaleDateString('nl-NL', { weekday: 'long', day: 'numeric', month: 'long' });
+}
+const itemTime = x => Math.max(x.updated || 0, x.created || 0) || Date.parse(x.date || '') || 0;
+
+async function timelineItems(onlyShared) {
+  const [allTrips, entries, sightings, feed] = await Promise.all([db.all('trips'), db.all('entries'), db.all('sightings'), cloud.configured() ? cloud.feed() : []]);
+  const tripsById = new Map(allTrips.filter(t => !onlyShared || isShared(t)).map(t => [t.id, t]));
+  const out = [];
+  const edited = x => x.editedBy && x.updated && x.created && x.updated - x.created > 60e3;
+  for (const e of entries) {
+    const trip = tripsById.get(e.tripId); if (!trip) continue;
+    out.push({ kind: 'entry', at: itemTime(e), trip, x: e, who: edited(e) ? e.editedBy : e.by, edit: edited(e) });
+  }
+  for (const s of sightings) {
+    const trip = tripsById.get(s.tripId); if (!trip) continue;
+    out.push({ kind: 'sighting', at: itemTime(s), trip, x: s, who: edited(s) ? s.editedBy : s.by, edit: edited(s) });
+  }
+  for (const ev of feed) {
+    const trip = tripsById.get(ev.tripId);
+    if (trip && ev.kind === 'plan') out.push({ kind: 'plan', at: ev.at, trip, ev, who: ev.who });
+  }
+  return out.sort((a, b) => b.at - a.at);
+}
+
+function timelineHtml(items, { names, animals, shared }) {
+  const who = id => !id || id === ME?.id ? 'Jij' : (names[id] || 'Een reisgenoot');
+  const q = v => `“${v}”`;
+  let last = '';
+  return items.map(it => {
+    const d = dayLabel(it.at), head = d !== last ? `<div class="tl-day">${esc(d)}</div>` : '';
+    last = d;
+    const base = `#/reis/${encodeURIComponent(it.trip.id)}`;
+    let ico = '🗺️', text = '', href = base, photos = [], sub = '';
+    if (it.kind === 'entry') {
+      const e = it.x;
+      ico = '📔'; href = base;
+      text = it.edit ? `bewerkte het verhaal${e.title ? ` ${q(e.title)}` : ''}` : `schreef een verhaal${e.title ? `: ${q(e.title)}` : ''}`;
+      sub = (e.text || '').replace(/\s+/g, ' ').slice(0, 110);
+      photos = e.photos || [];
+    } else if (it.kind === 'sighting') {
+      const s = it.x, a = animals.find(y => y.id === s.animalId);
+      ico = a?.emoji || '🐾'; href = `${base}/dieren/${encodeURIComponent(s.animalId)}`;
+      text = it.edit ? `bewerkte de waarneming van ${a ? a.name : 'een dier'}` : `spotte ${a ? a.name : 'een dier'}`;
+      sub = [s.place, s.note].filter(Boolean).join(' · ').slice(0, 110);
+      photos = s.photos || [];
+    } else {
+      href = `${base}/plan`;
+      text = feedText(it.ev, animals);
+    }
+    const name = who(it.who);
+    return `${head}<a class="tl-item" href="${href}">
+      <span class="tl-dot">${esc(ico)}</span>
+      <div class="tl-body">
+        <div class="tl-text">${shared ? `<b>${esc(name)}</b> ` : ''}${esc(shared ? text : text.charAt(0).toUpperCase() + text.slice(1))}</div>
+        ${sub ? `<div class="tl-sub">${esc(sub)}</div>` : ''}
+        ${photos.length ? `<div class="tl-photos">${photos.slice(0, 3).map(p => `<img data-photo="${esc(p)}" alt="">`).join('')}${photos.length > 3 ? `<span class="tl-more">+${photos.length - 3}</span>` : ''}</div>` : ''}
+        <div class="tl-meta">${shared ? '👥 ' : '🧳 '}${esc(it.trip.name)} · ${esc(new Date(it.at).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' }))}</div>
+      </div></a>`;
+  }).join('');
 }
 
 route('/', async () => {
@@ -324,13 +379,22 @@ route('/', async () => {
   const tip = TIPS[(new Date().getDate() + new Date().getMonth()) % TIPS.length];
   const todayStop = trip && t >= trip.start && t <= trip.end ? stopOnDate(trip, t) : null;
 
-  const recent = (await db.all('sightings')).sort((a, b) => (b.created || 0) - (a.created || 0)).slice(0, 6);
-  const recentHtml = recent.length ? `<div class="gallery">${recent.map(s => {
-    const a = animals.find(x => x.id === s.animalId);
-    const pid = s.photos?.[0];
-    return `<a class="ph" href="#/collectie/${encodeURIComponent(s.animalId)}" style="display:block">${pid ? `<img data-photo="${esc(pid)}" alt="">` : `<div style="display:grid;place-items:center;height:100%;font-size:2rem">${esc(a?.emoji || '🐾')}</div>`}
-      <div style="position:absolute;left:0;right:0;bottom:0;padding:14px 6px 5px;background:linear-gradient(transparent,rgba(0,0,0,.7));color:#fff;font-size:.7rem;font-weight:700">${esc(a?.name || '')}</div></a>`;
-  }).join('')}</div>` : '';
+  // Tijdlijn: wat er is gebeurd in je gedeelde reizen (zonder gedeelde reis: je eigen reizen).
+  const sharedTrips = (await db.all('trips')).filter(isShared);
+  const hasShared = sharedTrips.length > 0;
+  const tlAll = await timelineItems(hasShared);
+  const TL_MAX = 25;
+  const tl = tlAll.slice(0, TL_MAX);
+  const names = hasShared ? await cloud.profileNames() : {};
+  const shareHint = !acc ? ''
+    : !acc.loggedIn ? `<a class="card tight row" href="#/account" style="text-decoration:none;color:inherit"><span style="font-size:1.6rem">👥</span><div style="flex:1"><b>Samen reizen</b><div class="small muted">Log in en deel een reis: dan zie je hier alles wat je reisgenoten schrijven, spotten en plannen.</div></div><span class="chev">›</span></a>`
+    : !hasShared ? `<a class="card tight row" href="#/reis" style="text-decoration:none;color:inherit"><span style="font-size:1.6rem">👥</span><div style="flex:1"><b>Deel een reis</b><div class="small muted">Nodig je reisgenoten uit of open hun uitnodiging. Dan zie je hier wat de groep beleeft.</div></div><span class="chev">›</span></a>` : '';
+  const timeline = `
+    <div class="section-title"><h2>${hasShared ? 'Tijdlijn gedeelde reizen' : 'Tijdlijn'}</h2>${acc?.loggedIn ? `<a href="#/meldingen" class="small">🔔 Meldingen ›</a>` : ''}</div>
+    ${tl.length ? `<div class="timeline" id="timeline">${timelineHtml(tl, { names, animals, shared: hasShared })}</div>
+      ${tlAll.length > TL_MAX ? `<p class="small muted" style="text-align:center">Oudere activiteit vind je in <a href="#/reis">Gedeelde reizen</a>.</p>` : ''}`
+      : `<div class="empty" style="padding:24px 12px"><div class="big">🕰️</div>${hasShared ? 'Nog niets gebeurd in je gedeelde reizen. Schrijf een verhaal of spot een dier – je reisgenoten zien het hier ook.' : 'Hier verschijnt wat je schrijft, spot en plant in je reizen.'}</div>`}
+    ${shareHint}`;
 
   view.innerHTML = `
     <section class="hero">
@@ -347,8 +411,6 @@ route('/', async () => {
     ${!todayStop && tonight ? `<a class="card tight row" href="#/ontdek/overnachten" style="text-decoration:none;color:inherit"><span style="font-size:1.6rem">🛏️</span><div><div class="small muted">Vannacht slaap je in</div><b>${esc(tonight.name)}</b>${tonight.place ? ` <span class="muted">· ${esc(tonight.place)}</span>` : ''}</div></a>` : ''}
 
     <a class="card tight row" id="wxHome" href="#/weer" style="text-decoration:none;color:inherit">${wxHomeHtml(await db.getKV('weather', null), trip, todayStop)}</a>
-
-    ${accountCardHtml(acc)}
 
     <div class="stats">
       <a class="stat" href="#/collectie"><b>${got}<small style="font-size:.8rem;color:var(--muted)">/${animals.length}</small></b><span>Dieren</span></a>
@@ -367,17 +429,13 @@ route('/', async () => {
       <a href="#/weer"><span class="ico">🌤️</span>Weer</a>
     </div>
 
-    <div class="card" style="background:var(--accent-soft);border-color:transparent">
+    ${timeline}
+
+    <div class="card" style="background:var(--accent-soft);border-color:transparent;margin-top:16px">
       <div class="small" style="font-weight:800;color:var(--accent-2)">💡 TIP VAN DE DAG</div>
       <div>${esc(tip)}</div>
     </div>
 
-    ${recent.length ? `<div class="section-title"><h2>Laatst gespot</h2><a href="#/collectie" class="small">Collectie ›</a></div>${recentHtml}` : ''}
-
-    <div class="section-title"><h2>Niet te missen</h2><a href="#/ontdek" class="small">Alles ›</a></div>
-    <div class="list">
-      ${ATTRACTIONS.filter(a => a.must).slice(0, 6).map(a => attractionRow(a, visited)).join('')}
-    </div>
     <p class="small muted" style="text-align:center">${photoCount} foto's veilig opgeslagen op dit toestel · <a href="#/instellingen">Back-up maken</a></p>
   `;
 }, { tab: 'home', title: 'Namibië' });
@@ -409,8 +467,8 @@ route('/reis', async () => {
   const list = await trips();
   const entries = await db.all('entries');
   if (!list.length) {
-    view.innerHTML = `<div class="empty"><div class="big">📔</div><h2>Begin je reisdagboek</h2>
-      <p>Maak een reis aan en leg elke dag je avonturen vast met verhalen, foto's en locaties.</p>
+    view.innerHTML = `<div class="empty"><div class="big">👥</div><h2>Nog geen reizen</h2>
+      <p>Maak een reis aan en deel hem met je reisgenoten: samen een reisplan, dagboek en dierenboek. Of open de uitnodiging die je hebt gekregen.</p>
       <button class="btn" id="new">＋ Nieuwe reis</button>
       ${cloud.configured() ? '<div style="margin-top:10px"><button class="btn ghost" id="openInv">🔗 Uitnodiging van een reisgenoot openen</button></div>' : ''}</div>`;
     $('#new').onclick = () => tripForm();
@@ -426,7 +484,7 @@ route('/reis', async () => {
   ${cloud.configured() ? '<button class="btn ghost block" id="openInv" style="margin-top:6px">🔗 Uitnodiging openen</button>' : ''}`;
   $('#new').onclick = () => tripForm();
   $('#openInv')?.addEventListener('click', openInviteSheet);
-}, { tab: 'reis', title: 'Reisdagboek' });
+}, { tab: 'reis', title: 'Gedeelde reizen' });
 
 route('/reis/nieuw', async () => {
   const trip = await currentTrip();
@@ -528,6 +586,7 @@ async function tripSightings(trip) {
     .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.created || 0) - (a.created || 0));
 }
 const isShared = trip => !!(trip?.cloud && !trip.cloud.removed);
+let tripBookFilter = 'alle';
 const whoName = (names, x) => isMine(x) ? 'Jij' : (names[x.by] || 'Reisgenoot');
 
 route('/reis/:id/dieren', async id => {
@@ -540,34 +599,50 @@ route('/reis/:id/dieren', async id => {
   const by = new Map();
   for (const x of list) { if (!by.has(x.animalId)) by.set(x.animalId, []); by.get(x.animalId).push(x); }
   const spotted = animals.filter(a => by.has(a.id));
+  const todo = animals.length - spotted.length;
   const photoCount = list.reduce((n, x) => n + (x.photos?.length || 0), 0);
   const people = new Map();
   for (const x of list) { const k = isMine(x) ? 'me' : x.by; people.set(k, { name: whoName(names, x), n: (people.get(k)?.n || 0) + 1 }); }
   const pct = Math.round(spotted.length / animals.length * 100);
 
-  const slot = a => {
+  const tripHref = a => `#/reis/${encodeURIComponent(trip.id)}/dieren/${encodeURIComponent(a.id)}`;
+  const slot = (a, i) => {
     const l = by.get(a.id);
+    const n = '#' + String(i + 1).padStart(3, '0');
+    if (!l) return `<a class="slot" href="${tripHref(a)}"><span class="num">${n}</span><span class="stars">${stars(a.rarity || 1)}</span><span class="emoji">${esc(a.emoji)}</span><span class="nm">${esc(a.name)}</span></a>`;
     const cover = l.find(x => x.photos?.length)?.photos[0];
     const who = isShared(trip) ? [...new Set(l.map(x => whoName(names, x)))] : [];
-    return `<a class="slot got ${cover ? '' : 'noimg'}" href="#/reis/${encodeURIComponent(trip.id)}/dieren/${encodeURIComponent(a.id)}">
+    return `<a class="slot got ${cover ? '' : 'noimg'}" href="${tripHref(a)}">
       ${who.length ? `<span class="by">${esc(who.length > 1 ? `${who.length} personen` : who[0])}</span>` : ''}${l.length > 1 ? `<span class="count">${l.length}×</span>` : ''}
       ${cover ? `<img data-photo="${esc(cover)}" alt="">` : `<span class="emoji">${esc(a.emoji)}</span>`}<span class="nm">${esc(a.name)}</span></a>`;
   };
-  spotted.sort((a, b) => (by.get(b.id)[0].date || '').localeCompare(by.get(a.id)[0].date || ''));
+  const cats = [...CATEGORIES, { id: 'eigen', name: 'Eigen soorten' }];
+  const f = tripBookFilter;
+  const pass = a => f === 'alle' || (f === 'got' && by.has(a.id)) || (f === 'todo' && !by.has(a.id));
+  let book = '';
+  for (const c of cats) {
+    const items = animals.map((a, i) => [a, i]).filter(([a]) => a.cat === c.id && pass(a));
+    if (!items.length) continue;
+    const gotHere = animals.filter(a => a.cat === c.id && by.has(a.id)).length;
+    const totHere = animals.filter(a => a.cat === c.id).length;
+    book += `<div class="section-title"><h3 style="margin:0">${esc(c.name)}</h3><span class="small muted">${gotHere}/${totHere}</span></div>
+      <div class="collection">${items.map(([a, i]) => slot(a, i)).join('')}</div>`;
+  }
 
   view.innerHTML = tripTabs(trip, 'dieren') + `
     <div class="card">
       <div class="row"><div style="font-size:2rem">🦁</div><div style="flex:1"><b>${isShared(trip) ? 'Ons dierenboek' : 'Dierenboek van deze reis'}</b>
-        <div class="small muted">${spotted.length} ${spotted.length === 1 ? 'soort' : 'soorten'} · ${list.length} ${list.length === 1 ? 'waarneming' : 'waarnemingen'} · ${photoCount} ${photoCount === 1 ? 'foto' : "foto's"}</div></div>
+        <div class="small muted">${spotted.length} van ${animals.length} soorten verzameld · ${list.length} ${list.length === 1 ? 'waarneming' : 'waarnemingen'} · ${photoCount} ${photoCount === 1 ? 'foto' : "foto's"}</div></div>
         <b style="font-size:1.4rem;color:var(--accent)">${pct}%</b></div>
       <div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>
       ${list.length ? `<a class="btn secondary sm" href="#/reis/${encodeURIComponent(trip.id)}/dieren/kaart" style="margin-top:10px">🗺️ Op de kaart met het reisplan</a>` : ''}
-      ${isShared(trip) ? `<div class="note" style="margin-top:10px">👥 Gedeeld: iedereen in deze reis ziet hier alle dieren en foto's die de groep heeft gespot.</div>` : ''}
+      ${isShared(trip) ? `<div class="note" style="margin-top:10px">👥 Gedeeld: iedereen in deze reis ziet hier welke dieren de groep al heeft gespot – en welke nog gevonden moeten worden. Tik op een leeg vakje voor een voorbeeldfoto.</div>` : ''}
       ${people.size && isShared(trip) ? `<div class="who-chips">${[...people.values()].map(p => `<span>${esc(p.name)} · ${p.n}</span>`).join('')}</div>` : ''}
     </div>
-    ${spotted.length ? `<div class="collection">${spotted.map(slot).join('')}</div>`
-      : `<div class="empty"><div class="big">🐾</div>${canEditTrip(trip) ? `Nog geen dieren in deze reis. Tik op ＋ als je een dier ziet${isShared(trip) ? ' – je reisgenoten zien het meteen' : ''}.` : 'Nog geen dieren gespot in deze reis.'}</div>`}
+    <div class="chips">${[['alle', 'Alle'], ['got', `Verzameld (${spotted.length})`], ['todo', `Nog te vinden (${todo})`]].map(([k, nm]) => `<button class="chip ${f === k ? 'active' : ''}" data-tf="${k}">${esc(nm)}</button>`).join('')}</div>
+    ${book || `<div class="empty"><div class="big">${f === 'todo' ? '🏆' : '🐾'}</div>${f === 'todo' ? 'Alles gevonden – wat een groep!' : canEditTrip(trip) ? `Nog geen dieren in deze reis. Tik op ＋ als je een dier ziet${isShared(trip) ? ' – je reisgenoten zien het meteen' : ''}.` : 'Nog geen dieren gespot in deze reis.'}</div>`}
     <p class="small muted" style="text-align:center;margin:16px 70px 0">Je eigen waarnemingen staan ook in <a href="#/collectie">je persoonlijke dierenboek</a>.</p>`;
+  $$('[data-tf]', view).forEach(b => b.onclick = () => { tripBookFilter = b.dataset.tf; rerender(); });
   if (canEditTrip(trip)) fab('Dier gespot', () => { location.hash = `#/reis/${encodeURIComponent(trip.id)}/spot`; });
 }, { tab: 'reis', parent: '#/reis' });
 
@@ -618,8 +693,10 @@ route('/reis/:id/dieren/:animal', async (id, animalId) => {
   view.innerHTML = `
     <div class="card"><div class="row"><span style="font-size:2.2rem">${esc(a.emoji)}</span><div style="flex:1"><h2 style="margin:0">${esc(a.name)}</h2>
       ${a.sci ? `<div class="small muted" style="font-style:italic">${esc(a.sci)}</div>` : ''}</div><a class="btn ghost sm" href="#/collectie/${encodeURIComponent(a.id)}">ℹ️ Info</a></div>
-      <div class="small muted" style="margin-top:6px">${list.length} ${list.length === 1 ? 'waarneming' : 'waarnemingen'} in ${esc(trip.name)}</div></div>
-    ${canEditTrip(trip) ? `<button class="btn block" id="spot" style="margin-bottom:14px">📸 Waarneming toevoegen</button>` : ''}
+      <div class="small muted" style="margin-top:6px">${list.length ? `${list.length} ${list.length === 1 ? 'waarneming' : 'waarnemingen'} in ${esc(trip.name)}` : `<span class="tag">Nog te vinden</span> in ${esc(trip.name)}`}</div></div>
+    ${photos.length ? '' : `<div class="refbox" id="ref"><div class="refnone"><span>${esc(a.emoji)}</span><div class="small muted">Voorbeeldfoto laden…</div></div></div>`}
+    ${!list.length && (a.where || a.fact) ? `<div class="card tight">${a.where ? `<div class="small">🔎 <b>Waar te zien:</b> ${esc(a.where)}</div>` : ''}${a.fact ? `<div class="small muted" style="margin-top:4px">${esc(a.fact)}</div>` : ''}</div>` : ''}
+    ${canEditTrip(trip) ? `<button class="btn block" id="spot" style="margin-bottom:14px">📸 ${list.length ? 'Waarneming toevoegen' : 'Gespot! Toevoegen aan het boek'}</button>` : ''}
     ${photos.length ? `<div class="section-title"><h2>Foto's</h2><span class="small muted">${photos.length}</span></div>
       <div class="gallery">${photos.map(({ p, x }) => `<div class="ph" data-p="${esc(p)}"><img data-photo="${esc(p)}" alt="">
         ${isShared(trip) ? `<div style="position:absolute;left:0;right:0;bottom:0;padding:12px 6px 4px;background:linear-gradient(transparent,rgba(0,0,0,.7));color:#fff;font-size:.68rem;font-weight:700">${esc(whoName(names, x))}</div>` : ''}</div>`).join('')}</div>` : ''}
@@ -637,6 +714,7 @@ route('/reis/:id/dieren/:animal', async (id, animalId) => {
     sightingForm(a, x, { trip, onSaved: back });
   });
   $$('.gallery .ph').forEach(el => el.onclick = () => { const img = $('img', el); if (img?.src) lightbox(img.src); });
+  fillRefImage($('#ref'), a);
 }, { tab: 'reis', parent: id => `#/reis/${encodeURIComponent(id)}/dieren` });
 
 function entryForm(trip, entry, prefillPlace = '') {
@@ -784,7 +862,7 @@ route('/collectie/:id', async rawId => {
   const photos = sightings.flatMap(s => (s.photos || []).map(p => ({ p, s })));
 
   view.innerHTML = `
-    <div class="animal-hero">${cover ? `<img data-photo="${esc(cover)}" alt="">` : `<span class="emoji">${esc(a.emoji)}</span>`}</div>
+    <div class="animal-hero" ${cover ? '' : 'id="ref"'}>${cover ? `<img data-photo="${esc(cover)}" alt="">` : `<span class="emoji">${esc(a.emoji)}</span>`}</div>
     <div class="card">
       <div class="row"><span class="tag">#${String(idx + 1).padStart(3, '0')}</span>${sightings.length ? '<span class="tag gold">✓ Verzameld</span>' : '<span class="tag">Nog niet gespot</span>'}<span class="spacer"></span>
         <span class="small" style="color:var(--gold)" title="${rarityLabel(a.rarity)}">${stars(a.rarity || 1)}</span></div>
@@ -821,6 +899,7 @@ route('/collectie/:id', async rawId => {
     await db.setKV('customAnimals', (await db.getKV('customAnimals', [])).filter(x => x.id !== id));
     location.hash = '#/collectie';
   });
+  if (!cover) fillRefImage($('#ref'), a, { hero: true });
   if (query === 'spot') { history.replaceState(null, '', '#/collectie/' + encodeURIComponent(id)); sightingForm(a); }
 }, { tab: 'collectie', parent: '#/collectie' });
 
@@ -1445,7 +1524,7 @@ function stopForm(plan, i, save) {
 
 async function addPlaceToPlan(place, note = '') {
   const trip = await currentTrip();
-  if (!trip) { toast('Maak eerst een reis aan in het dagboek.'); location.hash = '#/reis'; return; }
+  if (!trip) { toast('Maak eerst een reis aan onder Gedeelde reizen.'); location.hash = '#/reis'; return; }
   trip.plan = Array.isArray(trip.plan) ? trip.plan : [];
   const near = trip.plan.find(s => kmBetween(s, place) <= 60);
   if (near && note) {
@@ -1689,7 +1768,7 @@ route('/join/:code', async code => {
   history.replaceState(null, '', '#/reis');
   if (!isStandalone()) {
     view.innerHTML = `<div class="card"><h2>🤝 Uitnodiging voor een reis</h2>
-      <p>Heb je de Namibië-app al op je beginscherm gezet? Open dan de <b>app</b> en plak daar de uitnodiging: <b>Dagboek → 🔗 Uitnodiging openen</b>. De app en de browser bewaren hun gegevens namelijk apart.</p>
+      <p>Heb je de Namibië-app al op je beginscherm gezet? Open dan de <b>app</b> en plak daar de uitnodiging: <b>Gedeelde reizen → 🔗 Uitnodiging openen</b>. De app en de browser bewaren hun gegevens namelijk apart.</p>
       <button class="btn block" id="copyInv">📋 Uitnodiging kopiëren</button>
       <button class="btn secondary block" id="here" style="margin-top:8px">Hier in de browser doorgaan</button></div>`;
     $('#copyInv').onclick = async () => { try { await navigator.clipboard.writeText(cloud.inviteLink(code)); toast('Gekopieerd – plak hem in de app'); } catch { toast('Kopiëren lukt niet; open de link in de app.'); } };
@@ -1853,7 +1932,7 @@ async function inviteFlow(trip) {
     <textarea class="input" id="lnk" readonly style="min-height:90px;font-size:.85rem">${esc(link)}</textarea>
     <div class="row wrap" style="margin-top:10px">${navigator.share ? '<button class="btn" id="shareL">📤 Delen</button>' : ''}<button class="btn secondary" id="copyL">📋 Kopiëren</button></div>
     <div class="note" style="margin-top:12px">🔐 De link bevat de geheime sleutel van jullie reis. Stuur hem alleen <b>rechtstreeks</b> naar je reisgenoot (bijv. in een privéchat), niet in een groep of op social media.</div>
-    <p class="small muted" style="margin-top:10px">💡 Laat je reisgenoot eerst de app op het beginscherm zetten. Opent de link in de browser in plaats van de app? Kies dan in de app <b>Dagboek → 🔗 Uitnodiging openen</b> en plak de link.</p>
+    <p class="small muted" style="margin-top:10px">💡 Laat je reisgenoot eerst de app op het beginscherm zetten. Opent de link in de browser in plaats van de app? Kies dan in de app <b>Gedeelde reizen → 🔗 Uitnodiging openen</b> en plak de link.</p>
     <div class="row" style="margin-top:10px"><span class="spacer"></span><button class="btn secondary" data-close>Klaar</button></div>`, { onClose: () => rerender() });
   $('#shareL', sh.root)?.addEventListener('click', async () => { try { await navigator.share({ title: 'Uitnodiging Namibië-reis', text: `Doe mee met onze reis "${trip.name}" in de Namibië-app:`, url: link }); } catch { /* geannuleerd */ } });
   $('#copyL', sh.root).onclick = async () => { try { await navigator.clipboard.writeText(link); toast('Link gekopieerd ✓'); } catch { $('#lnk', sh.root).select(); toast('Selecteer en kopieer de link'); } };
@@ -2179,6 +2258,7 @@ route('/instellingen', async () => {
         <li>Geen tracking of advertenties. Je gegevens blijven op dit toestel, behalve een back-up die jij zelf deelt en reizen die je bewust deelt met reisgenoten.</li>
         <li>Gedeelde reizen worden <b>end-to-end versleuteld</b> opgeslagen bij Supabase (EU): de server kan inhoud en foto's niet lezen; alleen je e-mailadres, naam en wie lid is van welke reis zijn er bekend.</li>
         <li>Bij het opslaan van foto's worden verborgen gegevens (EXIF) zoals GPS-locatie en toestelinformatie verwijderd. Bij een waarneming of verhaal wordt alleen de plek uit de foto overgenomen, zodat je hem op de kaart ziet – die kun je altijd wissen.</li>
+        <li>Voorbeeldfoto's van dieren komen van Wikipedia; daarbij wordt alleen de naam van de diersoort opgevraagd.</li>
         <li>Het weer wordt opgehaald bij Open-Meteo voor vaste plaatsen en de stops uit je reisplan; je eigen locatie wordt nooit verstuurd.</li>
         <li>Meldingen krijg je alleen van reizen waar je zelf lid van bent. Ze bevatten alleen de naam van je reisgenoot en het soort wijziging, nooit de inhoud.</li>
         <li>Je locatie wordt alleen opgevraagd als je zelf op "📍 Huidige locatie" tikt.</li>
@@ -2195,6 +2275,7 @@ route('/instellingen', async () => {
         <li>Alleen "Route" (Google Maps), de 🔎-zoekknoppen en het bellen vereisen een verbinding.</li>
       </ul>
       <button class="btn secondary sm" id="recheck">Offline-bestanden opnieuw downloaden</button>
+      <button class="btn secondary sm" id="refDl" style="margin-top:6px">🐾 Voorbeeldfoto's van dieren downloaden</button>
     </div>
     <div class="card"><h2>📲 Installeren als app</h2>
       <p class="small"><b>iPhone / iPad (Safari):</b> tik op Deel → "Zet op beginscherm".<br><b>Android (Chrome):</b> menu ⋮ → "App installeren" / "Toevoegen aan startscherm".</p></div>
@@ -2279,6 +2360,13 @@ route('/instellingen', async () => {
     const r = await swMessage({ type: 'precache' });
     toast(r?.ok ? 'Alle bestanden zijn offline opgeslagen ✓' : 'Downloaden mislukt, probeer het later opnieuw.');
     showOfflineStatus();
+  };
+  $('#refDl').onclick = async e => {
+    if (!navigator.onLine) return toast('Maak eerst verbinding met internet.');
+    const b = e.target; b.disabled = true;
+    const r = await downloadRefImages(await allAnimals(), (n, t) => { b.textContent = `Downloaden… ${n}/${t}`; });
+    b.disabled = false; b.textContent = "🐾 Voorbeeldfoto's van dieren downloaden";
+    toast(`${r.ok} van ${r.total} voorbeeldfoto's offline opgeslagen ✓`);
   };
   $('#wipe').onclick = async () => {
     if (!(await confirmSheet('Weet je het zeker? Alles wordt definitief verwijderd. Dit kan niet ongedaan worden gemaakt.', 'Alles wissen'))) return;

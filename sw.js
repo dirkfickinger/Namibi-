@@ -1,9 +1,11 @@
 // Service worker: maakt de app volledig offline beschikbaar.
 // Verhoog VERSION bij elke wijziging zodat geïnstalleerde apps de nieuwe versie ophalen.
-const VERSION = 'v10';
+const VERSION = 'v11';
 const SHELL = `shell-${VERSION}`;
 const TILES = 'tiles';
 const MAX_TILES = 3000; // ca. 50–80 MB aan bewaarde kaarttegels
+const REFIMG = 'refimg';  // voorbeeldfoto's van dieren (Wikipedia)
+const MAX_REFIMG = 250;
 const ASSETS = [
   './',
   'index.html',
@@ -20,6 +22,7 @@ const ASSETS = [
   'js/cloud.js',
   'js/weather.js',
   'js/exif.js',
+  'js/refimg.js',
   'vendor/supabase/supabase.js',
   'vendor/leaflet/leaflet.js',
   'vendor/leaflet/leaflet.css',
@@ -71,6 +74,22 @@ self.addEventListener('fetch', e => {
     return;
   }
 
+  // Voorbeeldfoto's van dieren: één keer ophalen, daarna uit de cache (ook offline).
+  if (url.hostname === 'upload.wikimedia.org') {
+    e.respondWith(
+      caches.open(REFIMG).then(async c => {
+        const cached = await c.match(req.url);
+        if (cached) return cached;
+        let res;
+        try { res = await fetch(req.url, { mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+        catch { try { return await fetch(req); } catch { return new Response('', { status: 504 }); } }
+        if (res.ok) { await c.put(req.url, res.clone()); trimCache(c, MAX_REFIMG); }
+        return res;
+      })
+    );
+    return;
+  }
+
   // Kaarttegels: bewaren zodat eerder bekeken gebieden offline zichtbaar blijven.
   if (url.hostname.endsWith('tile.openstreetmap.org')) {
     e.respondWith(
@@ -90,15 +109,16 @@ self.addEventListener('fetch', e => {
   }
 });
 
-let trimming = false;
-async function trimTiles(cache) {
-  if (trimming) return;
-  trimming = true;
+const trimming = new Set();
+async function trimCache(cache, max) {
+  if (trimming.has(max)) return;
+  trimming.add(max);
   try {
     const keys = await cache.keys();
-    for (let i = 0; i < keys.length - MAX_TILES; i++) await cache.delete(keys[i]);
-  } finally { trimming = false; }
+    for (let i = 0; i < keys.length - max; i++) await cache.delete(keys[i]);
+  } finally { trimming.delete(max); }
 }
+const trimTiles = cache => trimCache(cache, MAX_TILES);
 
 // Statusvragen vanuit de app (Instellingen → Offline gebruik).
 self.addEventListener('message', e => {
