@@ -22,7 +22,13 @@ Handig in de woestijn zonder bereik (zie *Offline gebruik* hieronder).
   bewerken of alleen bekijken. Iedereen met bewerkrechten kan elk verhaal, elke waarneming en elke foto in de reis
   aanpassen (de oorspronkelijke auteur blijft zichtbaar, met "bewerkt door …"). Alles is **end-to-end versleuteld**:
   de server kan de inhoud niet lezen.
-- **🔔 Meldingen**: voegt een reisgenoot iets toe aan het reisplan, het dagboek of het dierenboek, dan krijgen de
+- **💬 Reacties en 🐾 Mooi!**: iedereen in een gedeelde reis – ook wie alleen mag bekijken – kan onder een verhaal
+  reageren en het verhaal "mooi" vinden met een pootafdruk. Je kunt je eigen reactie of like weer intrekken; de eigenaar van
+  de reis kan reacties verwijderen, maar niemand kan de tekst van een ander aanpassen. Ook reacties zijn end-to-end versleuteld.
+- **📖 Fotoboek**: maak van een reis een fotoboek (A4) met omslag, de route, per dag de verhalen en foto's, de gespotte dieren
+  en desgewenst de reacties. Kies *Afdrukken → Opslaan als PDF* en laat de PDF afdrukken bij een fotoboek- of printservice,
+  of download het fotoboek als één bestand om op een computer te openen.
+- **🔔 Meldingen**: voegt een reisgenoot iets toe aan het reisplan, het dagboek of het dierenboek, of reageert iemand, dan krijgen de
   andere leden van díe reis een melding – in de app (🔔 met overzicht) en desgewenst als pushmelding, ook als de app dicht
   is (iPhone: vanaf iOS 16.4, app op het beginscherm). Wie geen lid is van de reis, krijgt nooit een melding.
 - **🌤️ Weer**: actueel weer en een verwachting van 7–14 dagen voor 11 plekken in Namibië én voor de stops uit je
@@ -31,6 +37,7 @@ Handig in de woestijn zonder bereik (zie *Offline gebruik* hieronder).
   en privacy-instellingen.
 - **📔 Reisdagboek**: maak een reis aan en leg per dag verhalen vast met foto's, plaats, GPS-locatie, overnachting en gereden km.
 - **🦁 Dierencollectie**: een verzamelboek met 76 Namibische diersoorten (zoogdieren, vogels, zeedieren, reptielen).
+  Zit je in een gedeelde reis, dan is het altijd één gezamenlijk boek met de dieren van de hele groep.
   Fotografeer een dier en het vakje kleurt in met jouw foto. Verder: zeldzaamheidssterren, weetjes, waar je het dier kunt zien, badges
   (o.a. *Grote Vijf*), meerdere waarnemingen per dier, een omslagfoto kiezen en eigen soorten toevoegen.
   **🔎 Voorbeeldfoto**: tik op een dier dat je nog niet hebt en je ziet een voorbeeldfoto (van Wikipedia), zodat je
@@ -120,7 +127,7 @@ Gedeelde reizen gebruiken [Supabase](https://supabase.com) (gratis instapniveau)
 | **End-to-end versleuteling** | Elke gedeelde reis heeft een eigen willekeurige sleutel (AES-256-GCM). Reisplan, verhalen, waarnemingen en foto's worden in de app versleuteld voordat ze worden verstuurd. Supabase bewaart alleen onleesbare blokken. |
 | **Sleutel alleen in de link** | De sleutel staat in de uitnodigingslink ná het `#`-teken; dat deel wordt nooit naar een server gestuurd. De app haalt hem direct uit de adresbalk en bewaart hem in de (bij vergrendeling versleutelde) app-opslag. |
 | **Eenmalige uitnodigingen** | Elke uitnodiging bevat een willekeurig token (128 bit). De server kent alleen de SHA-256-hash; uitnodigingen werken één keer en verlopen na 7 dagen. De eigenaar kan ze intrekken. |
-| **Rechten in de database (RLS)** | Alleen leden zien een reis. Kijkers kunnen niets wijzigen; bewerkers kunnen het reisplan en alle verhalen, waarnemingen en foto's in de reis aanpassen; alleen de eigenaar beheert leden. Auteur en tijdstip worden door de server gezet en zijn niet te vervalsen. Niet-ingelogden hebben nergens toegang. |
+| **Rechten in de database (RLS)** | Alleen leden zien een reis. Kijkers kunnen alleen reageren en liken (op eigen naam); bewerkers kunnen het reisplan en alle verhalen, waarnemingen en foto's in de reis aanpassen; alleen de eigenaar beheert leden. Auteur en tijdstip worden door de server gezet en zijn niet te vervalsen. Niet-ingelogden hebben nergens toegang. |
 | **Gekoppelde blokken** | Elk versleuteld blok is cryptografisch gekoppeld aan reis, soort en id, zodat blokken niet onopgemerkt verwisseld kunnen worden. |
 | **Meldingen alleen voor leden** | De Edge Function `notify` controleert de afzender (ingelogd, bewerker of eigenaar van de reis). Wie een melding krijgt, bepaalt de database: uitsluitend toestellen van leden van díe reis. Een melding bevat alleen de naam van de afzender en het soort wijziging (nooit de inhoud) en is versleuteld voor het ontvangende toestel. Alleen bekende pushdiensten (Apple, Google, Mozilla, Microsoft) zijn toegestaan; per reis en afzender hoogstens één melding per 20 seconden. |
 | **Sessie veilig bewaard** | De inlogsessie staat in de app-opslag (versleuteld als de app-vergrendeling aan staat), niet in `localStorage`. |

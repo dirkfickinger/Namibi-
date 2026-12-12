@@ -56,7 +56,7 @@ create sequence if not exists public.records_seq;
 create table if not exists public.records (
   trip_id uuid not null references public.trips(id) on delete cascade,
   id text not null check (id ~ '^[A-Za-z0-9_-]{1,64}$'),
-  kind text not null check (kind in ('trip', 'plan', 'entry', 'sighting', 'photo')),
+  kind text not null check (kind in ('trip', 'plan', 'entry', 'sighting', 'photo', 'comment', 'like')),
   ciphertext text not null check (char_length(ciphertext) <= 1000000),
   deleted boolean not null default false,
   author uuid not null default auth.uid() references auth.users(id) on delete cascade,
@@ -67,6 +67,9 @@ create table if not exists public.records (
 );
 create index if not exists records_sync_idx on public.records (trip_id, seq);
 alter table public.records alter column seq set default 0;
+alter table public.records drop constraint if exists records_kind_check;
+alter table public.records add constraint records_kind_check
+  check (kind in ('trip', 'plan', 'entry', 'sighting', 'photo', 'comment', 'like'));
 
 -- Hulpfuncties staan in een eigen schema dat niet via de API bereikbaar is.
 create schema if not exists private;
@@ -135,6 +138,13 @@ begin
     new.kind := old.kind;
     new.trip_id := old.trip_id;
     new.id := old.id;
+    -- Andermans reactie of like: alleen verwijderen is toegestaan (de eigenaar modereert), nooit de tekst wijzigen.
+    if old.kind in ('comment', 'like') and old.author is distinct from auth.uid() then
+      if not new.deleted then
+        raise exception 'not allowed: alleen de schrijver mag een reactie wijzigen' using errcode = '42501';
+      end if;
+      new.ciphertext := old.ciphertext;
+    end if;
   end if;
   new.updated_by := auth.uid();
   new.updated_at := now();
@@ -227,11 +237,20 @@ drop policy if exists records_select on public.records;
 create policy records_select on public.records for select to authenticated using (private.is_member(trip_id));
 drop policy if exists records_insert on public.records;
 create policy records_insert on public.records for insert to authenticated
-  with check (private.member_role(trip_id) in ('owner', 'editor') and author = auth.uid() and updated_by = auth.uid());
+  with check (
+    author = auth.uid() and updated_by = auth.uid() and (
+      private.member_role(trip_id) in ('owner', 'editor')
+      or (kind in ('comment', 'like') and private.member_role(trip_id) = 'viewer')));
+
 drop policy if exists records_update on public.records;
 create policy records_update on public.records for update to authenticated
-  using (private.member_role(trip_id) in ('owner', 'editor'))
-  with check (private.member_role(trip_id) in ('owner', 'editor') and updated_by = auth.uid());
+  using (
+    (kind not in ('comment', 'like') and private.member_role(trip_id) in ('owner', 'editor'))
+    or (kind in ('comment', 'like') and ((author = auth.uid() and private.is_member(trip_id)) or private.member_role(trip_id) = 'owner')))
+  with check (
+    updated_by = auth.uid() and (
+      (kind not in ('comment', 'like') and private.member_role(trip_id) in ('owner', 'editor'))
+      or (kind in ('comment', 'like') and ((author = auth.uid() and private.is_member(trip_id)) or private.member_role(trip_id) = 'owner'))));
 
 -- ---------- Rechten (minimaal) ----------
 revoke all on public.profiles, public.trips, public.trip_members, public.invites, public.records from anon, public;
@@ -319,6 +338,7 @@ begin
 end $$;
 
 -- Bepaalt voor de server wie een melding krijgt: uitsluitend de andere leden van DEZE reis.
+-- Bewerkers/eigenaar: reisplan, verhalen, dieren en reacties; kijkers: alleen reacties.
 -- Alleen aan te roepen door de server (service_role), na controle van de ingelogde afzender.
 create or replace function public.push_prepare(p_trip uuid, p_caller uuid) returns jsonb
 language plpgsql security definer set search_path = '' as $$
@@ -326,14 +346,15 @@ declare
   r text; last timestamptz; since timestamptz; k jsonb; subs jsonb; nm text;
 begin
   select m.role into r from public.trip_members m where m.trip_id = p_trip and m.user_id = p_caller;
-  if r is null or r not in ('owner', 'editor') then return jsonb_build_object('error', 'forbidden'); end if;
+  if r is null then return jsonb_build_object('error', 'forbidden'); end if;
   select s.last_at into last from public.push_state s where s.trip_id = p_trip and s.user_id = p_caller for update;
   if last is not null and last > now() - interval '20 seconds' then return jsonb_build_object('retry', 25); end if;
   since := greatest(coalesce(last, '-infinity'::timestamptz), now() - interval '15 minutes');
   select jsonb_object_agg(x.kind, x.n) into k from (
     select rc.kind, count(*) n from public.records rc
     where rc.trip_id = p_trip and rc.updated_by = p_caller and rc.updated_at > since and not rc.deleted
-      and rc.kind in ('plan', 'entry', 'sighting')
+      and rc.kind in ('plan', 'entry', 'sighting', 'comment')
+      and (r in ('owner', 'editor') or rc.kind = 'comment')
     group by rc.kind) x;
   if k is null then return jsonb_build_object('kinds', '{}'::jsonb, 'subs', '[]'::jsonb); end if;
   insert into public.push_state (trip_id, user_id, last_at) values (p_trip, p_caller, now())

@@ -372,6 +372,8 @@ export function sanitizeShared(kind, o) {
     return { animalId, date: date(o.date), place: str(o.place, 200), note: str(o.note, 2000), photos: ids(o.photos), ...coords(o), created: time(o.created), animal: a };
   }
   if (kind === 'photo') return { created: time(o.created), taken: time(o.taken), type: ['image/jpeg', 'image/png', 'image/webp'].includes(o.type) ? o.type : 'image/jpeg' };
+  if (kind === 'comment') { const target = id(o.target), text = str(o.text, 2000).trim(); return target && text ? { target, text, created: time(o.created), edited: time(o.edited) } : null; }
+  if (kind === 'like') { const target = id(o.target); return target ? { target, created: time(o.created) } : null; }
   return null;
 }
 

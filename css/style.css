@@ -363,8 +363,8 @@ a.icon-btn { text-decoration: none; color: inherit; }
 .wxplace summary::-webkit-details-marker { display: none; }
 
 /* Tijdlijn gedeelde reizen (beginscherm) */
-.timeline { position: relative; margin: 0 0 8px; }
-.timeline::before { content: ''; position: absolute; left: 17px; top: 8px; bottom: 8px; width: 2px; background: var(--line); border-radius: 2px; }
+.hometl { position: relative; margin: 0 0 8px; }
+.hometl::before { content: ''; position: absolute; left: 17px; top: 8px; bottom: 8px; width: 2px; background: var(--line); border-radius: 2px; }
 .tl-day { position: relative; margin: 14px 0 6px 44px; font-size: .78rem; font-weight: 800; text-transform: capitalize; color: var(--muted); }
 .tl-day:first-child { margin-top: 2px; }
 .tl-item { position: relative; display: flex; gap: 10px; text-decoration: none; color: inherit; padding: 6px 0; }
@@ -386,3 +386,37 @@ a.icon-btn { text-decoration: none; color: inherit; }
 .refcap a { color: #fff; text-decoration: underline; }
 .refnone { display: flex; gap: 12px; align-items: center; padding: 14px; }
 .refnone > span { font-size: 2.2rem; opacity: .5; filter: grayscale(1); }
+
+/* Reacties en likes (🐾 Mooi!) onder verhalen */
+.react { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.react-bar { display: flex; gap: 8px; }
+.react-bar button { display: inline-flex; align-items: center; gap: 6px; border: 1.5px solid var(--line); background: var(--surface); color: var(--text);
+  border-radius: 99px; padding: 6px 12px; font: inherit; font-size: .85rem; font-weight: 700; cursor: pointer; }
+.react-bar button:disabled { opacity: .55; cursor: default; }
+.react-bar .pi { font-size: 1.05rem; line-height: 1; filter: grayscale(1); opacity: .75; transition: transform .2s; }
+.react-bar .paw.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-2); }
+.react-bar .paw.on .pi { filter: none; opacity: 1; }
+.react-bar .paw .cnt { background: var(--accent); color: #fff; border-radius: 99px; padding: 0 7px; font-size: .72rem; line-height: 1.5; }
+.react-bar .paw.pop .pi { animation: pawpop .38s ease-out; }
+@keyframes pawpop { 0% { transform: scale(1); } 45% { transform: scale(1.7) rotate(-14deg); } 100% { transform: scale(1); } }
+.likers { font-size: .78rem; font-weight: 650; color: var(--accent-2); margin-top: 8px; }
+.cmts { margin-top: 10px; display: grid; gap: 8px; }
+.cmt { display: flex; gap: 8px; align-items: flex-start; }
+.cmt .avatar { flex: 0 0 auto; }
+.cmt .bubble { flex: 1; min-width: 0; background: var(--surface-2); border-radius: 4px 14px 14px 14px; padding: 7px 11px; }
+.cmt .who { display: flex; align-items: baseline; gap: 8px; font-size: .78rem; }
+.cmt .who span { color: var(--muted); }
+.cmt .who .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: .8rem; cursor: pointer; padding: 0 2px; }
+.cmt .txt { font-size: .9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cform { display: flex; gap: 6px; margin-top: 10px; }
+.cform .input { flex: 1; margin: 0; border-radius: 99px; padding: 8px 14px; font-size: .9rem; }
+.cform .btn { border-radius: 99px; min-width: 42px; }
+
+/* Fotoboek */
+.bk-opts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; }
+.bk-opt { font-size: .85rem; font-weight: 600; display: inline-flex; gap: 6px; align-items: center; }
+@media print {
+  .topbar, .bottomnav, .fab, .no-print, .toast, .sheet-backdrop { display: none !important; }
+  body { background: #fff !important; padding: 0 !important; }
+  main#view { padding: 0 !important; margin: 0 !important; max-width: none !important; }
+}

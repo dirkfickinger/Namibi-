@@ -1,6 +1,6 @@
 // Service worker: maakt de app volledig offline beschikbaar.
 // Verhoog VERSION bij elke wijziging zodat geïnstalleerde apps de nieuwe versie ophalen.
-const VERSION = 'v12';
+const VERSION = 'v13';
 const SHELL = `shell-${VERSION}`;
 const TILES = 'tiles';
 const MAX_TILES = 3000; // ca. 50–80 MB aan bewaarde kaarttegels
@@ -23,6 +23,7 @@ const ASSETS = [
   'js/weather.js',
   'js/exif.js',
   'js/refimg.js',
+  'js/photobook.js',
   'vendor/supabase/supabase.js',
   'vendor/leaflet/leaflet.js',
   'vendor/leaflet/leaflet.css',

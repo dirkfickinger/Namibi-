@@ -8,6 +8,7 @@ import * as cloud from './cloud.js';
 import { WEATHER_PLACES, describe as wxDescribe, fetchWeather } from './weather.js';
 import { readGps } from './exif.js';
 import { fillRefImage, downloadAll as downloadRefImages } from './refimg.js';
+import { BOOK_CSS, buildBook, standaloneHtml } from './photobook.js';
 
 // ============ Beveiliging: niet in een frame laten draaien (clickjacking) ============
 if (window.top !== window.self) {
@@ -201,10 +202,10 @@ async function allAnimals() {
   const custom = await db.getKV('customAnimals', []);
   return [...ANIMALS, ...custom];
 }
-async function sightingsByAnimal(scope = 'mine') {
+// Het dierenboek is altijd gezamenlijk: je eigen waarnemingen én die van je reisgenoten in gedeelde reizen.
+async function sightingsByAnimal() {
   const map = new Map();
   for (const s of await db.all('sightings')) {
-    if (scope !== 'group' && !isMine(s)) continue;
     if (!map.has(s.animalId)) map.set(s.animalId, []);
     map.get(s.animalId).push(s);
   }
@@ -315,6 +316,14 @@ async function timelineItems(onlyShared) {
     const trip = tripsById.get(ev.tripId);
     if (trip && ev.kind === 'plan') out.push({ kind: 'plan', at: ev.at, trip, ev, who: ev.who });
   }
+  if (cloud.configured()) {
+    const ents = new Map(entries.map(e => [e.id, e]));
+    for (const r of Object.values(await db.getKV('reactions', {}))) {
+      const trip = tripsById.get(r.tripId);
+      if (!trip || r.deleted || r.kind !== 'comment' || !ents.has(r.target)) continue;
+      out.push({ kind: 'comment', at: r.created || 0, trip, r, entry: ents.get(r.target), who: r.by });
+    }
+  }
   return out.sort((a, b) => b.at - a.at);
 }
 
@@ -339,6 +348,10 @@ function timelineHtml(items, { names, animals, shared }) {
       text = it.edit ? `bewerkte de waarneming van ${a ? a.name : 'een dier'}` : `spotte ${a ? a.name : 'een dier'}`;
       sub = [s.place, s.note].filter(Boolean).join(' · ').slice(0, 110);
       photos = s.photos || [];
+    } else if (it.kind === 'comment') {
+      ico = '💬'; href = base;
+      text = `reageerde op ${q(it.entry.title || 'een verhaal')}`;
+      sub = it.r.text.replace(/\s+/g, ' ').slice(0, 110);
     } else {
       href = `${base}/plan`;
       text = feedText(it.ev, animals);
@@ -391,7 +404,7 @@ route('/', async () => {
     : !hasShared ? `<a class="card tight row" href="#/reis" style="text-decoration:none;color:inherit"><span style="font-size:1.6rem">👥</span><div style="flex:1"><b>Deel een reis</b><div class="small muted">Nodig je reisgenoten uit of open hun uitnodiging. Dan zie je hier wat de groep beleeft.</div></div><span class="chev">›</span></a>` : '';
   const timeline = `
     <div class="section-title"><h2>${hasShared ? 'Tijdlijn gedeelde reizen' : 'Tijdlijn'}</h2>${acc?.loggedIn ? `<a href="#/meldingen" class="small">🔔 Meldingen ›</a>` : ''}</div>
-    ${tl.length ? `<div class="timeline" id="timeline">${timelineHtml(tl, { names, animals, shared: hasShared })}</div>
+    ${tl.length ? `<div class="hometl" id="timeline">${timelineHtml(tl, { names, animals, shared: hasShared })}</div>
       ${tlAll.length > TL_MAX ? `<p class="small muted" style="text-align:center">Oudere activiteit vind je in <a href="#/reis">Gedeelde reizen</a>.</p>` : ''}`
       : `<div class="empty" style="padding:24px 12px"><div class="big">🕰️</div>${hasShared ? 'Nog niets gebeurd in je gedeelde reizen. Schrijf een verhaal of spot een dier – je reisgenoten zien het hier ook.' : 'Hier verschijnt wat je schrijft, spot en plant in je reizen.'}</div>`}
     ${shareHint}`;
@@ -546,6 +559,8 @@ route('/reis/:id', async id => {
   $('#editTrip').onclick = () => tripForm(trip);
 
   const names = trip.cloud ? await cloud.profileNames() : {};
+  const shared = isShared(trip);
+  const reacts = shared ? await cloud.reactions(trip.id) : [];
   view.innerHTML = tripTabs(trip, 'dagboek') + `
     <div class="card">
       <div class="muted small">${fmtDateLong(trip.start)} – ${fmtDateLong(trip.end)}</div>
@@ -555,6 +570,7 @@ route('/reis/:id', async id => {
         <div class="stat"><b>${photos}</b><span>Foto's</span></div>
         <div class="stat"><b>${km.toLocaleString('nl-NL')}</b><span>Km gereden</span></div>
       </div>
+      ${entries.length ? `<a class="btn secondary sm" href="#/reis/${encodeURIComponent(trip.id)}/fotoboek" style="margin-top:12px">📖 Fotoboek maken</a>` : ''}
     </div>
     ${entries.length ? `<div class="timeline">${entries.map(e => {
       const day = daysBetween(trip.start, e.date) + 1;
@@ -568,6 +584,7 @@ route('/reis/:id', async id => {
         <div class="row" style="margin-top:8px"><span class="spacer"></span>
           ${e.lat ? `<a class="btn ghost sm" href="${esc(mapsSearch(Number(e.lat) + ',' + Number(e.lng)))}" target="_blank" rel="noopener">🗺️ Kaart</a>` : ''}
           ${canEditItem(trip, e) ? `<button class="btn ghost sm" data-edit="${esc(e.id)}">Bewerken</button>` : ''}</div>
+        ${shared ? `<div class="react" data-react="${esc(e.id)}">${reactHtml(trip, e, reacts.filter(r => r.target === e.id), names)}</div>` : ''}
       </article>`;
     }).join('')}</div>` : `<div class="empty"><div class="big">✍️</div>Nog geen verhalen. Tik op ＋ om je eerste dag vast te leggen.</div>`}
   `;
@@ -576,9 +593,154 @@ route('/reis/:id', async id => {
     if (ed) entryForm(trip, entries.find(x => x.id === ed.dataset.edit));
     const img = ev.target.closest('img[data-lb]');
     if (img?.src) lightbox(img.src);
+    if (shared) reactClick(ev, trip, entries);
   };
+  view.onsubmit = ev => { if (shared) reactSubmit(ev, trip, entries); };
   if (canEditTrip(trip)) fab('Nieuw verhaal', () => entryForm(trip));
 }, { tab: 'reis', parent: '#/reis' });
+
+// ---- Reacties en likes (🐾 "Mooi!") op verhalen in een gedeelde reis; ook kijkers mogen reageren ----
+const timeAgo = ts => {
+  const m = Math.round((Date.now() - ts) / 60000);
+  if (m < 1) return 'zojuist';
+  if (m < 60) return `${m} min`;
+  if (m < 24 * 60) return `${Math.round(m / 60)} u`;
+  return new Date(ts).toLocaleDateString('nl-NL', { day: 'numeric', month: 'short' });
+};
+function reactHtml(trip, e, list, names) {
+  const me = ME?.id;
+  const likes = list.filter(r => r.kind === 'like');
+  const cmts = list.filter(r => r.kind === 'comment');
+  const iLike = !!me && likes.some(r => r.by === me);
+  const nm = id => id === me ? 'Jij' : (names[id] || 'Reisgenoot');
+  const likers = [...new Set(likes.map(r => r.by))].sort((a, b) => (b === me) - (a === me)).map(nm);
+  const owner = trip.cloud?.role === 'owner';
+  return `
+    <div class="react-bar">
+      <button class="paw ${iLike ? 'on' : ''}" data-like="${esc(e.id)}" aria-pressed="${iLike}" ${me ? '' : 'disabled'} aria-label="${iLike ? 'Niet meer mooi vinden' : 'Mooi!'}"><span class="pi">🐾</span><span>${iLike ? 'Mooi!' : 'Mooi'}</span>${likes.length ? `<span class="cnt">${likes.length}</span>` : ''}</button>
+      <button class="cbtn" data-cfocus="${esc(e.id)}" ${me ? '' : 'disabled'}><span class="pi">💬</span><span>${cmts.length ? `${cmts.length} ${cmts.length === 1 ? 'reactie' : 'reacties'}` : 'Reageer'}</span></button>
+    </div>
+    ${likers.length ? `<div class="likers">🐾 ${esc(likers.length > 3 ? `${likers.slice(0, 2).join(', ')} en ${likers.length - 2} anderen` : likers.join(likers.length === 2 ? ' en ' : ', '))} ${likers.length === 1 && likers[0] !== 'Jij' ? 'vindt' : 'vinden'} dit mooi</div>` : ''}
+    ${cmts.length ? `<div class="cmts">${cmts.map(c => `
+      <div class="cmt" data-cid="${esc(c.id)}">
+        <span class="avatar sm">${initial(nm(c.by) === 'Jij' ? names[me] || 'J' : nm(c.by))}</span>
+        <div class="bubble"><div class="who"><b>${esc(nm(c.by))}</b><span>${esc(timeAgo(c.created || Date.now()))}${c.edited ? ' · bewerkt' : ''}</span>
+          ${c.by === me || owner ? `<button class="x" data-cdel="${esc(c.id)}" aria-label="Reactie verwijderen">✕</button>` : ''}</div>
+          <div class="txt">${esc(c.text)}</div></div>
+      </div>`).join('')}</div>` : ''}
+    ${me ? `<form class="cform" data-cform="${esc(e.id)}"><input class="input" name="c" maxlength="2000" placeholder="Schrijf een reactie…" autocomplete="off" enterkeyhint="send"><button class="btn sm" type="submit" aria-label="Plaatsen">➤</button></form>`
+      : `<div class="small muted" style="margin-top:6px"><a href="#/account">Log in</a> om te reageren.</div>`}`;
+}
+async function refreshReact(trip, entryId) {
+  const el = $(`.react[data-react="${CSS.escape(entryId)}"]`);
+  if (!el) return;
+  const [list, names] = await Promise.all([cloud.reactions(trip.id, entryId), cloud.profileNames()]);
+  const keep = $('input', el)?.value || '';
+  el.innerHTML = reactHtml(trip, { id: entryId }, list, names);
+  if (keep && $('input', el)) $('input', el).value = keep;
+}
+async function reactClick(ev, trip) {
+  const like = ev.target.closest('[data-like]');
+  if (like) {
+    like.disabled = true;
+    let on = false;
+    try { on = await cloud.toggleLike(trip.id, like.dataset.like); if (on) like.classList.add('pop'); } catch (err) { toast(err.message || 'Mislukt'); }
+    setTimeout(() => refreshReact(trip, like.dataset.like), on ? 380 : 0);
+    return;
+  }
+  const f = ev.target.closest('[data-cfocus]');
+  if (f) { $(`.cform[data-cform="${CSS.escape(f.dataset.cfocus)}"] input`)?.focus(); return; }
+  const del = ev.target.closest('[data-cdel]');
+  if (del) {
+    const box = del.closest('.react');
+    if (!(await confirmSheet('Deze reactie verwijderen?', 'Verwijderen'))) return;
+    try { await cloud.removeReaction(trip.id, del.dataset.cdel); } catch (err) { toast(err.message || 'Mislukt'); }
+    refreshReact(trip, box.dataset.react);
+  }
+}
+async function reactSubmit(ev, trip) {
+  const form = ev.target.closest('[data-cform]');
+  if (!form) return;
+  ev.preventDefault();
+  const input = $('input', form);
+  const text = input.value.trim();
+  if (!text) return;
+  input.disabled = true;
+  try { await cloud.addComment(trip.id, form.dataset.cform, text); input.value = ''; }
+  catch (err) { toast(err.message || 'Reageren mislukt'); }
+  input.disabled = false;
+  await refreshReact(trip, form.dataset.cform);
+}
+
+// ============ Fotoboek ============
+route('/reis/:id/fotoboek', async id => {
+  const trip = await db.get('trips', id);
+  if (!trip) { location.hash = '#/reis'; return; }
+  setTitle('Fotoboek');
+  const [entries, sightings, animals, names] = await Promise.all([
+    db.byIndex('entries', 'tripId', id), tripSightings(trip), allAnimals(), cloud.profileNames()]);
+  entries.sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.created || 0) - (b.created || 0));
+  const reacts = isShared(trip) ? await cloud.reactions(trip.id) : [];
+  const plan = trip.plan?.length ? planSchedule(trip, trip.plan) : [];
+  const saved = await db.getKV('bookOpts', {});
+  const opts = { route: true, animals: true, animalPhotos: false, comments: true, newPage: true, ...saved };
+  const coverOpts = [...entries.flatMap(e => e.photos || []), ...sightings.flatMap(s => s.photos || [])];
+  const { html, photoCount, days } = buildBook({ trip, entries, sightings, animals, names, reactions: reacts, plan, meId: ME?.id, opts });
+  const opt = (k, label) => `<label class="bk-opt"><input type="checkbox" data-opt="${k}" ${opts[k] ? 'checked' : ''}> ${label}</label>`;
+  view.innerHTML = `
+    <style>${BOOK_CSS}</style>
+    <div class="card no-print">
+      <div class="row"><div style="font-size:2rem">📖</div><div style="flex:1"><b>Fotoboek van ${esc(trip.name)}</b>
+        <div class="small muted">${days} ${days === 1 ? 'dag' : 'dagen'} · ${entries.length} ${entries.length === 1 ? 'verhaal' : 'verhalen'} · ${photoCount} foto's</div></div></div>
+      <div class="bk-opts">
+        ${opt('route', '🗺️ Route')}${opt('animals', '🦁 Dieren')}${opt('animalPhotos', '📷 Alle dierfoto\'s')}${isShared(trip) ? opt('comments', '💬 Reacties') : ''}${opt('newPage', '📄 Elke dag op een nieuwe pagina')}
+      </div>
+      ${coverOpts.length > 1 ? `<button class="btn ghost sm" id="pickCover" style="margin-top:6px">🖼️ Omslagfoto kiezen</button>` : ''}
+      <div class="row" style="margin-top:12px;flex-wrap:wrap;gap:8px">
+        <button class="btn" id="print">🖨️ Afdrukken / PDF</button>
+        <button class="btn secondary" id="dl">💾 Download (HTML)</button>
+      </div>
+      <p class="small muted" style="margin:10px 0 0">Kies bij afdrukken <b>"Opslaan als PDF"</b> (formaat A4, achtergrondafbeeldingen aan). Die PDF kun je laten afdrukken bij een fotoboek- of printservice. Lukt afdrukken niet op je telefoon? Gebruik <b>Download</b> en open het bestand op een computer.</p>
+    </div>
+    <div id="book">${html}</div>`;
+  const book = $('#book');
+  hydrate(book);
+  $$('[data-opt]').forEach(c => c.onchange = async () => { await db.setKV('bookOpts', { ...opts, [c.dataset.opt]: c.checked }); rerender(); });
+  $('#pickCover')?.addEventListener('click', () => {
+    const s = openSheet(`<h2>Omslagfoto</h2><div class="gallery">${coverOpts.slice(0, 120).map(p => `<div class="ph" data-c="${esc(p)}"><img data-photo="${esc(p)}" alt=""></div>`).join('')}</div>
+      <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn secondary" data-close>Sluiten</button></div>`);
+    hydrate(s.root);
+    $$('[data-c]', s.root).forEach(el => el.onclick = async () => { await db.setKV('bookOpts', { ...opts, cover: el.dataset.c }); s.close('ok'); rerender(); });
+  });
+  const ready = async () => {
+    const imgs = $$('img', book);
+    await hydrate(book);
+    await Promise.all(imgs.map(i => i.complete && i.src ? 0 : new Promise(r => { i.onload = i.onerror = r; setTimeout(r, 4000); })));
+  };
+  $('#print').onclick = async e => {
+    e.target.disabled = true; const t = e.target.textContent; e.target.textContent = 'Foto\'s laden…';
+    await ready();
+    e.target.disabled = false; e.target.textContent = t;
+    document.body.classList.add('printing-book');
+    try { window.print(); } catch { toast('Afdrukken wordt hier niet ondersteund. Gebruik Download.'); }
+    setTimeout(() => document.body.classList.remove('printing-book'), 1000);
+  };
+  $('#dl').onclick = async e => {
+    const b = e.target; b.disabled = true; b.textContent = 'Bezig…';
+    try {
+      await ready();
+      const out = await standaloneHtml($('.pbook', book), trip.name, async pid => (await db.get('photos', pid))?.blob);
+      const blob = new Blob([out], { type: 'text/html' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `Fotoboek ${trip.name.replace(/[\\/:*?"<>|]+/g, '').slice(0, 60)}.html`;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      toast('Fotoboek gedownload ✓ Open het op een computer en kies Afdrukken → Opslaan als PDF.', 6000);
+    } catch (err) { toast(err.message || 'Downloaden mislukt'); }
+    b.disabled = false; b.textContent = '💾 Download (HTML)';
+  };
+}, { tab: 'reis', parent: id => `#/reis/${encodeURIComponent(id)}` });
 
 // ============ Dierenboek van een reis (bij een gedeelde reis: van de hele groep) ============
 async function tripSightings(trip) {
@@ -762,11 +924,10 @@ function entryForm(trip, entry, prefillPlace = '') {
 }
 
 // ============ COLLECTIE ============
-let collFilter = 'alle', collScope = 'mine';
+let collFilter = 'alle';
 route('/collectie', async () => {
   const hasGroup = (await db.all('sightings')).some(s => !isMine(s));
-  if (!hasGroup) collScope = 'mine';
-  const [animals, sMap] = await Promise.all([allAnimals(), sightingsByAnimal(collScope)]);
+  const [animals, sMap] = await Promise.all([allAnimals(), sightingsByAnimal()]);
   const got = animals.filter(a => sMap.has(a.id)).length;
   const pct = Math.round(got / animals.length * 100);
   const covers = new Map();
@@ -787,8 +948,7 @@ route('/collectie', async () => {
 
   let html = `
     <div class="card">
-      ${hasGroup ? `<div class="seg" style="grid-template-columns:1fr 1fr;margin-bottom:12px"><a href="#" data-scope="mine" class="${collScope === 'mine' ? 'active' : ''}">📖 Mijn boek</a><a href="#" data-scope="group" class="${collScope === 'group' ? 'active' : ''}">👥 Groepsboek</a></div>` : ''}
-      <div class="row"><div style="font-size:2rem">📖</div><div style="flex:1"><b>${collScope === 'group' ? 'Ons groepsboek' : 'Mijn dierenboek'}</b><div class="small muted">${got} van ${animals.length} soorten verzameld</div></div><b style="font-size:1.4rem;color:var(--accent)">${pct}%</b></div>
+      <div class="row"><div style="font-size:2rem">📖</div><div style="flex:1"><b>${hasGroup ? 'Ons dierenboek' : 'Mijn dierenboek'}</b><div class="small muted">${got} van ${animals.length} soorten verzameld${hasGroup ? ' – samen met je reisgenoten' : ''}</div></div><b style="font-size:1.4rem;color:var(--accent)">${pct}%</b></div>
       <div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>
       <a class="btn secondary sm" href="#/collectie/kaart" style="margin-top:10px">🗺️ Bekijk waar je dieren zag</a>
       ${badges(got, sMap, animals)}
@@ -805,7 +965,6 @@ route('/collectie', async () => {
   html += `<div style="margin-top:20px"><a class="btn secondary block" href="#/collectie/nieuw">＋ Eigen soort toevoegen</a></div>`;
   view.innerHTML = html;
   $$('.chip', view).forEach(b => b.onclick = () => { collFilter = b.dataset.f; render(); });
-  $$('[data-scope]', view).forEach(b => b.onclick = e => { e.preventDefault(); collScope = b.dataset.scope; render(); });
   fab('Dier gespot', () => { location.hash = '#/spot'; });
 }, { tab: 'collectie', title: 'Dierencollectie' });
 
@@ -844,9 +1003,9 @@ route('/collectie/nieuw', async () => {
 
 route('/collectie/kaart', async () => {
   const all = await db.all('sightings');
-  const group = collScope === 'group' && all.some(x => !isMine(x));
-  await animalMap({ sightings: all.filter(x => group || isMine(x)), routeTrip: await currentTrip(),
-    title: group ? '👥 Groepsboek op de kaart' : '📖 Waar je dieren zag' });
+  const group = all.some(x => !isMine(x));
+  await animalMap({ sightings: all, routeTrip: await currentTrip(),
+    title: group ? '👥 Waar we de dieren zagen' : '📖 Waar je dieren zag' });
 }, { tab: 'collectie', title: 'Dierenkaart', parent: '#/collectie' });
 
 route('/collectie/:id', async rawId => {
@@ -2056,6 +2215,8 @@ function feedText(ev, animals) {
     const nm = a ? `${a.emoji} ${a.name}` : 'een dier';
     return ev.action === 'add' ? `spotte ${nm}${ev.photos ? ` (${ev.photos} ${ev.photos === 1 ? 'foto' : "foto's"})` : ''}` : `bewerkte de waarneming van ${nm}`;
   }
+  if (ev.kind === 'comment') return `reageerde op ${ev.title ? q(ev.title) : 'een verhaal'}${ev.text ? `: ${q(ev.text)}` : ''}`;
+  if (ev.kind === 'like') return `vindt ${ev.title ? q(ev.title) : 'een verhaal'} mooi 🐾`;
   return 'werkte de reis bij';
 }
 function feedHref(ev) {

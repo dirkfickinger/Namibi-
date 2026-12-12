@@ -2,7 +2,8 @@
 // wanneer iemand iets heeft toegevoegd of gewijzigd.
 //
 // Privacy & beveiliging
-// - De afzender moet ingelogd zijn (JWT wordt hier gecontroleerd) en eigenaar of bewerker van de reis zijn.
+// - De afzender moet ingelogd zijn (JWT wordt hier gecontroleerd) en lid van de reis zijn. Bewerkers/eigenaar melden
+//   wijzigingen aan plan, verhalen en dieren; een kijker alleen een eigen reactie.
 // - Wie een melding krijgt, bepaalt de database (public.push_prepare): uitsluitend toestellen van leden van
 //   DEZE reis. Wie geen lid is, krijgt nooit een melding.
 // - De server kan de reisinhoud niet lezen (end-to-end versleuteld); de melding bevat daarom alleen de naam
@@ -45,6 +46,7 @@ function message(name: string, kinds: Record<string, number>) {
   if (kinds.plan) parts.push('het reisplan bijgewerkt');
   if (kinds.entry) parts.push(kinds.entry === 1 ? 'een verhaal geplaatst' : `${kinds.entry} verhalen geplaatst of bewerkt`);
   if (kinds.sighting) parts.push(kinds.sighting === 1 ? 'een dier gespot' : `${kinds.sighting} dieren gespot of bewerkt`);
+  if (kinds.comment) parts.push(kinds.comment === 1 ? 'een reactie geplaatst' : `${kinds.comment} reacties geplaatst`);
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} en ${parts.at(-1)}` : parts[0];
   return `${name} heeft ${list}.`;
 }

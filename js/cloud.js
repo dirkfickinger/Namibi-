@@ -224,7 +224,7 @@ export async function queue(items) {
   let added = 0;
   for (const it of items) {
     const trip = await db.get('trips', it.t);
-    if (!trip?.cloud || trip.cloud.removed || trip.cloud.role === 'viewer') continue;
+    if (!trip?.cloud || trip.cloud.removed || (trip.cloud.role === 'viewer' && !REACT.includes(it.k))) continue;
     if (!have.has(itemKey(it))) { ob.push(it); have.add(itemKey(it)); added++; }
   }
   if (added) { await db.setKV('outbox', ob); scheduleSync(); }
@@ -241,6 +241,57 @@ async function dequeue(it) {
   await db.setKV('outbox', ob.filter(o => itemKey(o) !== itemKey(it)));
 }
 export async function pendingCount(tripId) { return (await db.getKV('outbox', [])).filter(o => !tripId || o.t === tripId).length; }
+
+// ---------- Reacties en likes op verhalen (alle leden van een gedeelde reis, ook kijkers) ----------
+const REACT = ['comment', 'like'];
+const reactKV = () => db.getKV('reactions', {});
+// Alle (niet-verwijderde) reacties en likes van een reis, of van één verhaal.
+export async function reactions(tripId, target) {
+  return Object.values(await reactKV()).filter(r => r.tripId === tripId && !r.deleted && (!target || r.target === target))
+    .sort((a, b) => (a.created || 0) - (b.created || 0));
+}
+async function saveReaction(r) { const all = await reactKV(); all[r.id] = r; await db.setKV('reactions', all); }
+async function reactTrip(tripId) {
+  const trip = await db.get('trips', tripId);
+  if (!trip?.cloud || trip.cloud.removed) throw new Error('Reageren kan alleen in een gedeelde reis.');
+  const me = await currentUser();
+  if (!me) throw new Error('Log in om te reageren.');
+  return { trip, me };
+}
+export async function addComment(tripId, target, text) {
+  const { me } = await reactTrip(tripId);
+  text = String(text || '').trim().slice(0, 2000);
+  if (!text) return null;
+  const r = { id: uid(), tripId, kind: 'comment', target, text, by: me.id, created: Date.now() };
+  await saveReaction(r);
+  await queue([{ t: tripId, k: 'comment', i: r.id }]);
+  return r;
+}
+export async function editComment(tripId, rid, text) {
+  const { me } = await reactTrip(tripId);
+  const all = await reactKV(); const r = all[rid];
+  text = String(text || '').trim().slice(0, 2000);
+  if (!r || r.by !== me.id || !text) return;
+  all[rid] = { ...r, text, edited: Date.now() }; await db.setKV('reactions', all);
+  await queue([{ t: tripId, k: 'comment', i: rid }]);
+}
+// Intrekken: eigen reactie/like, of als eigenaar een reactie van een ander verwijderen.
+export async function removeReaction(tripId, rid) {
+  const { trip, me } = await reactTrip(tripId);
+  const all = await reactKV(); const r = all[rid];
+  if (!r || (r.by !== me.id && trip.cloud.role !== 'owner')) return;
+  all[rid] = { ...r, deleted: true }; await db.setKV('reactions', all);
+  await queue([{ t: tripId, k: r.kind, i: rid }]);
+}
+export async function toggleLike(tripId, target) {
+  const { me } = await reactTrip(tripId);
+  const mine = (await reactions(tripId, target)).filter(r => r.kind === 'like' && r.by === me.id);
+  if (mine.length) { for (const r of mine) await removeReaction(tripId, r.id); return false; }
+  const r = { id: uid(), tripId, kind: 'like', target, by: me.id, created: Date.now() };
+  await saveReaction(r);
+  await queue([{ t: tripId, k: 'like', i: r.id }]);
+  return true;
+}
 
 // ---------- Synchronisatie ----------
 let syncing = null, timer = null;
@@ -298,6 +349,9 @@ async function buildRow(be, tripIn, it) {
       const { id, tripId, by, ...rest } = s; obj = rest;
       if (s.animalId?.startsWith('c_')) { const a = (await db.getKV('customAnimals', [])).find(x => x.id === s.animalId); if (a) obj.animal = { name: a.name, sci: a.sci, emoji: a.emoji, cat: a.cat }; }
     }
+  } else if (REACT.includes(it.k)) {
+    const r = (await reactKV())[it.i];
+    if (r && r.tripId === trip.id && !r.deleted) obj = it.k === 'comment' ? { target: r.target, text: r.text, created: r.created, edited: r.edited } : { target: r.target, created: r.created };
   } else if (it.k === 'photo') {
     const p = await db.get('photos', it.i);
     if (p?.blob) {
@@ -315,13 +369,13 @@ async function buildRow(be, tripIn, it) {
 }
 
 async function pushTrip(be, trip) {
-  const items = (await db.getKV('outbox', [])).filter(o => o.t === trip.id);
+  let items = (await db.getKV('outbox', [])).filter(o => o.t === trip.id);
   if (!items.length) return;
-  if (trip.cloud.role === 'viewer') {
-    // Kijkers mogen niets wijzigen: lokale wijzigingen vervallen en de serverversie wordt opnieuw opgehaald.
-    for (const it of items) await dequeue(it);
+  if (trip.cloud.role === 'viewer' && items.some(it => !REACT.includes(it.k))) {
+    // Kijkers mogen alleen reageren en liken: andere lokale wijzigingen vervallen en de serverversie wordt opnieuw opgehaald.
+    for (const it of items.filter(x => !REACT.includes(x.k))) await dequeue(it);
     const st = await syncState(trip.cloud.id); st.cursor = 0; await saveSyncState(trip.cloud.id, st);
-    return;
+    items = items.filter(x => REACT.includes(x.k));
   }
   // Foto's eerst, zodat verhalen nooit naar een nog niet geüploade foto verwijzen.
   items.sort((a, b) => (a.k === 'photo' ? 0 : 1) - (b.k === 'photo' ? 0 : 1));
@@ -330,7 +384,7 @@ async function pushTrip(be, trip) {
     try {
       await be.push(await buildRow(be, trip, it));
       await dequeue(it);
-      if (['plan', 'entry', 'sighting'].includes(it.k)) notify = true;
+      if (['plan', 'entry', 'sighting', 'comment'].includes(it.k) && !(it.k === 'comment' && (await reactKV())[it.i]?.deleted)) notify = true;
     } catch (e) {
       if (isPermissionError(e)) {
         // Niet toegestaan (bijv. andermans verhaal): lokale wijziging vervalt, serverversie wordt opnieuw opgehaald.
@@ -384,6 +438,7 @@ async function pullTrip(be, trip, me) {
     feed.push({ id: `${row.kind}:${row.id}:${row.seq}`, at, tripId: trip.id, who: row.updated_by, kind: row.kind, ...ev });
   };
 
+  let reacts = null; // reacties/likes: één keer inlezen en aan het eind opslaan
   // Eerder mislukte foto-downloads opnieuw proberen.
   const retry = [];
   for (const r of st.retry) { if (!(await fetchPhoto(be, trip, r.id, r.meta))) retry.push(r); else changedAny = true; }
@@ -398,7 +453,7 @@ async function pullTrip(be, trip, me) {
       if (pending.has(`${row.kind}|${row.id}`)) continue; // eigen niet-verzonden wijziging gaat voor
       let obj;
       try { obj = sanitizeShared(row.kind, await decryptRecord(trip, row)); good++; } catch { bad++; continue; }
-      if (!obj) continue;
+      if (!obj && !(row.deleted && REACT.includes(row.kind))) continue; // ingetrokken like/reactie heeft geen inhoud meer
       changedAny = true;
       if (row.kind === 'trip') {
         if (!row.deleted) await updateTrip(trip, t => { Object.assign(t, { name: obj.name, start: obj.start || t.start, end: obj.end || t.end, who: obj.who }); if (t.end < t.start) t.end = t.start; });
@@ -424,6 +479,17 @@ async function pullTrip(be, trip, me) {
           note(row, { action: (await db.get('sightings', row.id)) ? 'edit' : 'add', animalId: obj.animalId, photos: obj.photos.length });
           await db.put('sightings', { ...rest, id: row.id, tripId: trip.id, by: row.author, editedBy: row.updated_by !== row.author ? row.updated_by : undefined });
         }
+      } else if (REACT.includes(row.kind)) {
+        reacts = reacts || await reactKV();
+        const had = reacts[row.id];
+        if (row.deleted) { if (had) reacts[row.id] = { ...had, deleted: true }; }
+        else {
+          if (!had || had.deleted) {
+            const ent = await db.get('entries', obj.target);
+            note(row, { target: obj.target, title: ent?.title || '', text: row.kind === 'comment' ? obj.text.slice(0, 80) : undefined });
+          }
+          reacts[row.id] = { ...obj, id: row.id, tripId: trip.id, kind: row.kind, by: row.author };
+        }
       } else if (row.kind === 'photo') {
         if (row.deleted) { if (await db.get('photos', row.id)) await deletePhoto(row.id); }
         else if (!(await fetchPhoto(be, trip, row.id, obj))) st.retry.push({ id: row.id, meta: obj });
@@ -434,6 +500,7 @@ async function pullTrip(be, trip, me) {
   // Klopt de reissleutel niet (alles onleesbaar)? Dan melden in plaats van stil falen.
   const keyError = bad > 0 && good === 0;
   if (!!trip.cloud.keyError !== keyError) { await updateTrip(trip, t => { if (t.cloud) t.cloud.keyError = keyError || undefined; }); changedAny = true; }
+  if (reacts) await db.setKV('reactions', reacts);
   await saveSyncState(trip.cloud.id, st);
   if (feed.length) await addToFeed(feed);
   try { await refreshProfiles(be, [...authors].filter(Boolean)); } catch { /* namen later */ }
